@@ -1,0 +1,171 @@
+import asyncio
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+
+def _ensure_optional_deps_stubbed() -> None:
+    """Stub google.genai and pyaudio when running unit tests without runtime deps."""
+    if "google.genai" not in sys.modules:
+        google_mod = sys.modules.setdefault("google", types.ModuleType("google"))
+        genai_mod = types.ModuleType("google.genai")
+        genai_types_mod = types.ModuleType("google.genai.types")
+        genai_mod.types = genai_types_mod
+        google_mod.genai = genai_mod
+        sys.modules["google.genai"] = genai_mod
+        sys.modules["google.genai.types"] = genai_types_mod
+
+    if "pyaudio" not in sys.modules:
+        pyaudio_mod = types.ModuleType("pyaudio")
+        pyaudio_mod.paInt16 = 8
+        sys.modules["pyaudio"] = pyaudio_mod
+
+
+_ensure_optional_deps_stubbed()
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import voice_mentor  # noqa: E402
+
+
+class RepoSecurityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmpdir.name).resolve()
+        self.repo = self.base / "repo"
+        self.outside = self.base / "outside"
+        self.repo.mkdir()
+        self.outside.mkdir()
+
+        # Normal files
+        (self.repo / "src").mkdir()
+        (self.repo / "src" / "Main.java").write_text("class Main {}", encoding="utf-8")
+
+        # Sensitive files inside repo
+        (self.repo / ".env").write_text("DB_PASS=secret", encoding="utf-8")
+        (self.repo / ".env.local").write_text("SUPABASE_KEY=secret", encoding="utf-8")
+        (self.repo / ".env.production").write_text("PROD_KEY=secret", encoding="utf-8")
+        (self.repo / "certs").mkdir()
+        (self.repo / "certs" / "server.pem").write_text("PEM", encoding="utf-8")
+        (self.repo / "certs" / "app.key").write_text("KEY", encoding="utf-8")
+        (self.repo / "certs" / "store.jks").write_text("JKS", encoding="utf-8")
+        (self.repo / "certs" / "client.p12").write_text("P12", encoding="utf-8")
+
+        # Excluded directory
+        (self.repo / "target").mkdir()
+        (self.repo / "target" / "app.jar").write_text("JAR", encoding="utf-8")
+
+        # Outside file + symlinks
+        (self.outside / "secret.txt").write_text("TOP_SECRET", encoding="utf-8")
+        (self.repo / "link_outside.txt").symlink_to(self.outside / "secret.txt")
+        (self.repo / "link_env.txt").symlink_to(self.repo / ".env.local")
+
+        self.repo_patch = patch.object(voice_mentor, "REPO_ROOT", self.repo)
+        self.repo_patch.start()
+
+    def tearDown(self) -> None:
+        self.repo_patch.stop()
+        self.tmpdir.cleanup()
+
+    def test_valid_file_and_listing(self) -> None:
+        listed = voice_mentor.list_repo_files()
+        self.assertEqual(listed["files"], ["src/Main.java"])
+
+        res = voice_mentor.read_repo_file("src/Main.java")
+        self.assertEqual(res["path"], "src/Main.java")
+        self.assertEqual(res["content"], "class Main {}")
+
+    def test_blocks_path_traversal(self) -> None:
+        with self.assertRaises(ValueError):
+            voice_mentor._resolve_repo_path("../outside/secret.txt")
+
+        read_res = voice_mentor.read_repo_file("../outside/secret.txt")
+        self.assertIn("error", read_res)
+
+        list_res = voice_mentor.list_repo_files("../outside")
+        self.assertIn("error", list_res)
+
+    def test_blocks_symlink_outside_repo(self) -> None:
+        with self.assertRaises(ValueError):
+            voice_mentor._resolve_repo_path("link_outside.txt")
+
+        read_res = voice_mentor.read_repo_file("link_outside.txt")
+        self.assertIn("error", read_res)
+
+        list_res = voice_mentor.list_repo_files("link_outside.txt")
+        self.assertIn("error", list_res)
+
+    def test_blocks_sensitive_files_and_symlinks_to_them(self) -> None:
+        blocked_paths = [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "certs/server.pem",
+            "certs/app.key",
+            "certs/store.jks",
+            "certs/client.p12",
+            "link_env.txt",
+            "target/app.jar",
+        ]
+        for rel_path in blocked_paths:
+            with self.subTest(rel_path=rel_path):
+                read_res = voice_mentor.read_repo_file(rel_path)
+                self.assertIn("error", read_res)
+                list_res = voice_mentor.list_repo_files(rel_path)
+                self.assertIn("error", list_res)
+
+
+class EchoGateTests(unittest.TestCase):
+    def test_half_duplex_skips_when_output_queued_or_playing(self) -> None:
+        sent = []
+
+        class FakeSession:
+            async def send_realtime_input(self, audio):
+                sent.append(audio)
+
+        async def scenario():
+            while not voice_mentor.audio_queue_mic.empty():
+                voice_mentor.audio_queue_mic.get_nowait()
+            while not voice_mentor.audio_queue_output.empty():
+                voice_mentor.audio_queue_output.get_nowait()
+
+            voice_mentor.is_playing_audio = False
+            await voice_mentor.audio_queue_output.put(b"speaker-audio")
+            await voice_mentor.audio_queue_mic.put({"data": b"mic-1", "mime_type": "audio/pcm"})
+
+            task = asyncio.create_task(voice_mentor.send_realtime(FakeSession(), half_duplex=True))
+            await asyncio.sleep(0.02)
+            self.assertEqual(sent, [])
+
+            # Drain output queue -> mic audio should now be sent
+            voice_mentor.audio_queue_output.get_nowait()
+            await voice_mentor.audio_queue_mic.put({"data": b"mic-2", "mime_type": "audio/pcm"})
+            await asyncio.sleep(0.02)
+            self.assertEqual(len(sent), 1)
+            self.assertEqual(sent[0]["data"], b"mic-2")
+
+            # Full-duplex (default) still sends while output is queued
+            await voice_mentor.audio_queue_output.put(b"speaker-audio")
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+            task_fd = asyncio.create_task(voice_mentor.send_realtime(FakeSession(), half_duplex=False))
+            await voice_mentor.audio_queue_mic.put({"data": b"mic-3", "mime_type": "audio/pcm"})
+            await asyncio.sleep(0.02)
+            self.assertEqual(len(sent), 2)
+            self.assertEqual(sent[1]["data"], b"mic-3")
+            task_fd.cancel()
+            try:
+                await task_fd
+            except asyncio.CancelledError:
+                pass
+
+        asyncio.run(scenario())
+
+
+if __name__ == "__main__":
+    unittest.main()
