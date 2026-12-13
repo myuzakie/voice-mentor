@@ -296,6 +296,8 @@ def run_single(
         prev = None
         prev_t = t0
         first = None
+        steady_start = None
+        steady_t0 = 0.0
 
         while proc.poll() is None:
             m = _read_proc_metrics(proc.pid)
@@ -304,6 +306,9 @@ def run_single(
                 if rss_init is None:
                     rss_init = m["rss_mb"]
                     first = m
+                if steady_start is None and (now - t0) >= 1.0:
+                    steady_start = m
+                    steady_t0 = now
                 rss_peak = max(rss_peak, m["rss_mb"], m["hwm_mb"])
                 rss_end = m["rss_mb"]
                 threads_max = max(threads_max, m["threads"])
@@ -334,6 +339,16 @@ def run_single(
             cpu_avg = 0.0
             wakeups_per_sec = 0.0
 
+        # Steady-state CPU & wakeups (after 1.0s startup warmup)
+        if steady_start is not None and prev is not None and (prev_t - steady_t0) >= 0.5:
+            steady_dt = prev_t - steady_t0
+            steady_cpu_s = max(0.0, (prev["cpu_ticks"] - steady_start["cpu_ticks"]) / float(CLK_TCK))
+            cpu_steady = (steady_cpu_s / steady_dt) * 100.0
+            wakeups_steady = max(0.0, (max_vol_switches - steady_start["vol_switches"]) / steady_dt)
+        else:
+            cpu_steady = cpu_avg
+            wakeups_steady = wakeups_per_sec
+
         cpu_peak = max(cpu_samples) if cpu_samples else cpu_avg
         latencies = child_data.get("latencies_ms") or []
         latency_med = statistics.median(latencies) if latencies else 0.0
@@ -343,9 +358,11 @@ def run_single(
             "rss_peak_mb": round(rss_peak, 2),
             "rss_end_mb": round(rss_end, 2),
             "cpu_avg_pct": round(cpu_avg, 2),
+            "cpu_steady_pct": round(cpu_steady, 2),
             "cpu_peak_pct": round(cpu_peak, 2),
             "threads": threads_max,
             "wakeups_per_sec": round(wakeups_per_sec, 1),
+            "wakeups_steady_per_sec": round(wakeups_steady, 1),
             "startup_ms": round(child_data.get("startup_ms", 0.0), 1),
             "latency_ms": round(latency_med, 1),
             "underruns": int(child_data.get("speaker_underruns", 0)),
@@ -420,6 +437,7 @@ def main() -> None:
     parser.add_argument("--mic-seconds", type=float, default=60.0)
     parser.add_argument("--result-file", default="")
     parser.add_argument("--json-out", default="")
+    parser.add_argument("--budget", default="", help="Path ke budget.json untuk validasi batas")
     parser.add_argument("--quick", action="store_true", help="Mode ringkas: 1 putaran, 5s idle/mic")
     args = parser.parse_args()
 
@@ -502,6 +520,36 @@ def main() -> None:
 
     print("\n=== JSON ===")
     print(json.dumps(report, indent=2))
+
+    if args.budget:
+        budget = json.loads(Path(args.budget).read_text(encoding="utf-8"))
+        tgt = budget.get("target", "headless")
+        sc_map = report["results"].get(tgt, {})
+        failures: list[str] = []
+
+        max_rss = float(budget.get("max_rss_peak_mb", 70.0))
+        for sc, data in sc_map.items():
+            rss = data["summary"]["rss_peak_mb"]["median"]
+            if rss > max_rss:
+                failures.append(f"{tgt}/{sc} rss_peak_mb={rss} > budget {max_rss}")
+
+        if "S2_idle" in sc_map:
+            s2 = sc_map["S2_idle"]["summary"]
+            cpu_key = "cpu_avg_pct" if args.idle_seconds >= 60.0 else "cpu_steady_pct"
+            wk_key = "wakeups_per_sec" if args.idle_seconds >= 60.0 else "wakeups_steady_per_sec"
+            max_cpu = float(budget.get("max_s2_idle_cpu_pct", 1.0))
+            max_wk = float(budget.get("max_s2_idle_wakeups_per_sec", 2.0))
+            if s2[cpu_key]["median"] > max_cpu:
+                failures.append(f"{tgt}/S2_idle {cpu_key}={s2[cpu_key]['median']} > budget {max_cpu}")
+            if s2[wk_key]["median"] > max_wk:
+                failures.append(f"{tgt}/S2_idle {wk_key}={s2[wk_key]['median']} > budget {max_wk}")
+
+        if failures:
+            print("\n[BUDGET FAILED]", file=sys.stderr)
+            for f in failures:
+                print(" -", f, file=sys.stderr)
+            sys.exit(1)
+        print("\n[BUDGET OK]")
 
 
 if __name__ == "__main__":

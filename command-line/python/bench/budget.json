@@ -1,0 +1,6 @@
+{
+  "target": "headless",
+  "max_rss_peak_mb": 70.0,
+  "max_s2_idle_cpu_pct": 1.0,
+  "max_s2_idle_wakeups_per_sec": 2.0
+}
