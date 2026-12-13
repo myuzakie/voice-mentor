@@ -96,15 +96,33 @@ def _list_repo_files_impl(subpath: str = "", repo_root: Path | None = None) -> d
 
     files = []
     truncated = False
-    for p in sorted(target.rglob("*")):
-        if not p.is_file():
-            continue
-        resolved = p.resolve()
-        if _is_blocked_path(resolved, repo_root=root):
-            continue
-        files.append(str(resolved.relative_to(root)))
-        if len(files) >= 150:
-            truncated = True
+    for current_root, dirs, filenames in os.walk(target, topdown=True, followlinks=False):
+        cur_path = Path(current_root)
+        kept_dirs = []
+        for d in sorted(dirs):
+            if d in EXCLUDED_PARTS:
+                continue
+            d_path = cur_path / d
+            if d_path.is_symlink():
+                continue
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            p = cur_path / fname
+            try:
+                resolved = p.resolve()
+            except OSError:
+                continue
+            if not resolved.is_file():
+                continue
+            if _is_blocked_path(resolved, repo_root=root):
+                continue
+            files.append(str(resolved.relative_to(root)))
+            if len(files) >= 150:
+                truncated = True
+                break
+        if truncated:
             break
 
     return {
@@ -134,11 +152,12 @@ def _read_repo_file_impl(
         return {"error": f"File tidak ditemukan: {relative_path}"}
 
     safe_limit = max(500, min(int(max_chars), 20000))
-    content = target.read_text(encoding="utf-8", errors="replace")
+    with target.open("r", encoding="utf-8", errors="replace") as fh:
+        chunk = fh.read(safe_limit + 1)
     return {
         "path": str(target.relative_to(root)),
-        "truncated": len(content) > safe_limit,
-        "content": content[:safe_limit],
+        "truncated": len(chunk) > safe_limit,
+        "content": chunk[:safe_limit],
     }
 
 

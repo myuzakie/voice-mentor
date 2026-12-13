@@ -56,9 +56,12 @@ class RepoSecurityTests(unittest.TestCase):
         (self.repo / "target").mkdir()
         (self.repo / "target" / "app.jar").write_text("JAR", encoding="utf-8")
 
-        # Outside file + symlinks
+        # Outside file + symlinks (file dan direktori keluar repo)
         (self.outside / "secret.txt").write_text("TOP_SECRET", encoding="utf-8")
+        (self.outside / "nested").mkdir()
+        (self.outside / "nested" / "leak.txt").write_text("LEAK", encoding="utf-8")
         (self.repo / "link_outside.txt").symlink_to(self.outside / "secret.txt")
+        (self.repo / "link_outside_dir").symlink_to(self.outside, target_is_directory=True)
         (self.repo / "link_env.txt").symlink_to(self.repo / ".env.local")
 
         self.repo_patch = patch.object(voice_mentor, "REPO_ROOT", self.repo)
@@ -95,6 +98,34 @@ class RepoSecurityTests(unittest.TestCase):
 
         list_res = voice_mentor.list_repo_files("link_outside.txt")
         self.assertIn("error", list_res)
+
+    def test_blocks_symlink_directory_outside_repo(self) -> None:
+        # Tidak diikuti saat listing root
+        listed = voice_mentor.list_repo_files()
+        self.assertEqual(listed["files"], ["src/Main.java"])
+
+        # Ditolak jika diakses langsung atau lewat subpath
+        with self.assertRaises(ValueError):
+            voice_mentor._resolve_repo_path("link_outside_dir")
+        with self.assertRaises(ValueError):
+            voice_mentor._resolve_repo_path("link_outside_dir/secret.txt")
+
+        self.assertIn("error", voice_mentor.list_repo_files("link_outside_dir"))
+        self.assertIn("error", voice_mentor.read_repo_file("link_outside_dir/secret.txt"))
+        self.assertIn("error", voice_mentor.read_repo_file("link_outside_dir/nested/leak.txt"))
+
+    def test_prunes_large_excluded_dirs_and_respects_150_file_limit(self) -> None:
+        (self.repo / ".git" / "objects").mkdir(parents=True)
+        for i in range(400):
+            (self.repo / "target" / f"build_{i}.class").write_bytes(b"0")
+            (self.repo / ".git" / "objects" / f"obj_{i}").write_bytes(b"0")
+        for i in range(180):
+            (self.repo / "src" / f"Service{i:03d}.java").write_text("class S {}", encoding="utf-8")
+
+        listed = voice_mentor.list_repo_files()
+        self.assertEqual(listed["count"], 150)
+        self.assertTrue(listed["truncated"])
+        self.assertTrue(all(not f.startswith(("target/", ".git/")) for f in listed["files"]))
 
     def test_blocks_sensitive_files_and_symlinks_to_them(self) -> None:
         blocked_paths = [
