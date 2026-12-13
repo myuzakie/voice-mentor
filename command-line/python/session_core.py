@@ -41,6 +41,10 @@ JITTER_BUFFER_BYTES = int(RECEIVE_SAMPLE_RATE * 2 * JITTER_BUFFER_MS / 1000)
 DEBUG_LOG_PATH = Path.home() / ".cache" / "voice-mentor.log"
 SETTINGS_PATH = Path.home() / ".config" / "voice-mentor" / "settings.json"
 
+_SPEAKER_STOP = object()
+_SPEAKER_FLUSH = object()
+_SPEAKER_TURN_DONE = object()
+
 
 def _load_settings() -> dict:
     try:
@@ -141,13 +145,22 @@ class LiveSessionCore:
         self.active_device_index: int | None = None
         self.active_device_name: str | None = None
         self._session = None
-        self._speaker_queue: queue.Queue[bytes] = queue.Queue()
-        self._speaker_flush_event = threading.Event()
-        self._speaker_turn_done = threading.Event()
+        self._speaker_queue: queue.Queue[object] = queue.Queue()
         self._speaker_thread: threading.Thread | None = None
+        self._mic_wake_event: asyncio.Event | None = None
         self._reset_mentor_bubble = False
         self._pya: pyaudio.PyAudio | None = None
         self.used_force_exit = False
+        self.last_mic_open_ms = 0.0
+
+    def _notify_mic_loop(self) -> None:
+        loop = self._loop
+        evt = self._mic_wake_event
+        if loop is not None and evt is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(evt.set)
+            except RuntimeError:
+                pass
 
     def _emit(self, name: str, *args) -> None:
         cb = getattr(self.callbacks, name, None)
@@ -182,12 +195,18 @@ class LiveSessionCore:
         self._mic_peak = 0.0
         self._emit("on_mic_level", 0.0, 0.0)
         self._stop_event.set()
+        self._notify_mic_loop()
+        self._speaker_queue.put_nowait(_SPEAKER_STOP)
         if self._loop and self._loop.is_running():
             self._loop.call_soon_threadsafe(self._cancel_all_tasks)
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2.0)
+        if self._speaker_thread and self._speaker_thread.is_alive():
+            self._speaker_thread.join(timeout=2.0)
         self._terminate_pya()
-        if self._thread and self._thread.is_alive():
+        if (self._thread and self._thread.is_alive()) or (
+            self._speaker_thread and self._speaker_thread.is_alive()
+        ):
             self.used_force_exit = True
             if allow_force_exit:
                 os._exit(0)
@@ -213,6 +232,7 @@ class LiveSessionCore:
         if not enabled:
             self._mic_peak = 0.0
             self._emit("on_mic_level", 0.0, 0.0)
+        self._notify_mic_loop()
 
     def list_input_devices(self) -> list[tuple[int, str]]:
         """Kembalikan daftar (index, name) untuk semua device input (maxInputChannels > 0)."""
@@ -306,6 +326,7 @@ class LiveSessionCore:
         self.active_device_name = name
         self._mic_peak = 0.0
         _save_settings({"input_device_name": name})
+        self._notify_mic_loop()
 
     def send_text_message(self, text: str):
         text = text.strip()
@@ -371,8 +392,7 @@ class LiveSessionCore:
                 self._speaker_queue.get_nowait()
             except queue.Empty:
                 break
-        self._speaker_flush_event.clear()
-        self._speaker_turn_done.clear()
+        self._mic_wake_event = asyncio.Event()
 
         self._emit("on_error", "")
         self._emit("on_status", "Connecting...")
@@ -395,21 +415,35 @@ class LiveSessionCore:
                 for t in tasks:
                     t.cancel()
                 self._session = None
-                self._speaker_flush_event.set()
+                self._speaker_queue.put_nowait(_SPEAKER_STOP)
                 if self._speaker_thread and self._speaker_thread.is_alive():
                     self._speaker_thread.join(timeout=1.5)
                 self._speaker_thread = None
 
     async def _mic_loop(self, session):
         assert self._pya is not None
+        assert self._mic_wake_event is not None
+
+        # Validasi resolusi device sejak start agar error --input-device langsung tampil
+        self._resolve_input_device()
+
         while not self._stop_event.is_set():
+            if not self._mic_enabled:
+                self._mic_wake_event.clear()
+                if not self._mic_enabled and not self._stop_event.is_set():
+                    await self._mic_wake_event.wait()
+                continue
+
             dev_idx = self._resolve_input_device()
             if dev_idx is None:
-                await asyncio.sleep(0.25)
+                self._mic_wake_event.clear()
+                if not self._stop_event.is_set():
+                    await self._mic_wake_event.wait()
                 continue
 
             stream = None
             stream_rate = SEND_SAMPLE_RATE
+            t_open = time.perf_counter()
             try:
                 with tools.suppress_audio_stderr(self.no_noise):
                     try:
@@ -442,20 +476,25 @@ class LiveSessionCore:
                     "on_error",
                     f"Gagal membuka stream mikrofon ({self.active_device_name or dev_idx}): {exc}",
                 )
-                while not self._stop_event.is_set() and self._requested_device_index == dev_idx:
-                    await asyncio.sleep(0.25)
+                self._mic_wake_event.clear()
+                if not self._stop_event.is_set():
+                    await self._mic_wake_event.wait()
                 continue
 
+            self.last_mic_open_ms = (time.perf_counter() - t_open) * 1000.0
+            self._debug_log(f"event=mic_opened device={dev_idx} open_ms={self.last_mic_open_ms:.1f}")
+
             try:
-                while not self._stop_event.is_set() and self._requested_device_index == dev_idx:
+                while (
+                    self._mic_enabled
+                    and not self._stop_event.is_set()
+                    and self._requested_device_index == dev_idx
+                ):
                     data = await asyncio.to_thread(
                         stream.read, CHUNK_SIZE, exception_on_overflow=False
                     )
                     if not self._mic_enabled:
-                        self._mic_peak *= 0.85
-                        self._emit("on_mic_level", 0.0, self._mic_peak)
-                        await asyncio.sleep(0.02)
-                        continue
+                        break
 
                     output_active = self._is_playing_audio or not self._speaker_queue.empty()
                     if self.half_duplex:
@@ -487,6 +526,8 @@ class LiveSessionCore:
                     stream.close()
                 except Exception:
                     pass
+                self._mic_peak = 0.0
+                self._emit("on_mic_level", 0.0, 0.0)
 
     async def _receive_loop(self, session):
         started_mentor_bubble = False
@@ -532,10 +573,13 @@ class LiveSessionCore:
                     self._debug_log(f"event=interrupted output_queue_size={qsize}")
                     while not self._speaker_queue.empty():
                         try:
-                            self._speaker_queue.get_nowait()
+                            item = self._speaker_queue.get_nowait()
+                            if item is _SPEAKER_STOP:
+                                self._speaker_queue.put_nowait(_SPEAKER_STOP)
+                                break
                         except queue.Empty:
                             break
-                    self._speaker_flush_event.set()
+                    self._speaker_queue.put_nowait(_SPEAKER_FLUSH)
                     if started_mentor_bubble and not marked_interrupted:
                         self._emit("on_mentor_delta", " …")
                         marked_interrupted = True
@@ -544,7 +588,6 @@ class LiveSessionCore:
                 if sc.model_turn:
                     for part in sc.model_turn.parts:
                         if part.inline_data and isinstance(part.inline_data.data, bytes):
-                            self._speaker_turn_done.clear()
                             self._speaker_queue.put_nowait(part.inline_data.data)
 
                 if sc.output_transcription and sc.output_transcription.text:
@@ -559,7 +602,7 @@ class LiveSessionCore:
                 if sc.turn_complete:
                     qsize = self._speaker_queue.qsize()
                     self._debug_log(f"event=turn_complete output_queue_size={qsize}")
-                    self._speaker_turn_done.set()
+                    self._speaker_queue.put_nowait(_SPEAKER_TURN_DONE)
                     started_mentor_bubble = False
                     marked_interrupted = False
                     self._emit("on_typing", False)
@@ -578,17 +621,44 @@ class LiveSessionCore:
         primed = False
         first_chunk_at = 0.0
         try:
-            while not self._stop_event.is_set() and self._session is not None:
-                if self._speaker_flush_event.is_set():
-                    self._speaker_flush_event.clear()
+            while not self._stop_event.is_set():
+                if not primed and not pre_roll:
+                    # Pure blocking saat idle: 0 polling, bangun lewat sentinel atau audio
+                    item = self._speaker_queue.get()
+                elif pre_roll and not primed:
+                    rem = max(
+                        0.005,
+                        (JITTER_BUFFER_MS / 1000.0) - (time.monotonic() - first_chunk_at),
+                    )
+                    try:
+                        item = self._speaker_queue.get(timeout=rem)
+                    except queue.Empty:
+                        primed = True
+                        self._is_playing_audio = True
+                        stream.write(bytes(pre_roll))
+                        pre_roll.clear()
+                        continue
+                else:
+                    try:
+                        item = self._speaker_queue.get(timeout=0.05)
+                    except queue.Empty:
+                        self._is_playing_audio = False
+                        primed = False
+                        self._half_duplex_hold_until = time.monotonic() + (
+                            HALF_DUPLEX_TAIL_MS / 1000.0
+                        )
+                        continue
+
+                if item is _SPEAKER_STOP:
+                    break
+
+                if item is _SPEAKER_FLUSH:
                     pre_roll.clear()
                     primed = False
                     self._is_playing_audio = False
-                    while not self._speaker_queue.empty():
-                        try:
-                            self._speaker_queue.get_nowait()
-                        except queue.Empty:
-                            break
+                    self._half_duplex_hold_until = time.monotonic() + (
+                        HALF_DUPLEX_TAIL_MS / 1000.0
+                    )
                     try:
                         stream.stop_stream()
                         stream.start_stream()
@@ -596,52 +666,73 @@ class LiveSessionCore:
                         pass
                     continue
 
-                try:
-                    chunk = self._speaker_queue.get(timeout=0.04)
-                except queue.Empty:
-                    if primed and self._is_playing_audio:
+                if item is _SPEAKER_TURN_DONE:
+                    if pre_roll:
+                        primed = True
+                        self._is_playing_audio = True
+                        stream.write(bytes(pre_roll))
+                        pre_roll.clear()
+                    if primed:
                         self._is_playing_audio = False
                         primed = False
                         self._half_duplex_hold_until = time.monotonic() + (
                             HALF_DUPLEX_TAIL_MS / 1000.0
                         )
-                    elif pre_roll and (
-                        self._speaker_turn_done.is_set()
-                        or (time.monotonic() - first_chunk_at) >= (JITTER_BUFFER_MS / 1000.0)
-                    ):
-                        primed = True
-                        self._is_playing_audio = True
-                        stream.write(bytes(pre_roll))
-                        pre_roll.clear()
                     continue
 
+                assert isinstance(item, bytes)
                 if not primed:
                     if not pre_roll:
                         first_chunk_at = time.monotonic()
-                    pre_roll.extend(chunk)
-                    while not self._speaker_queue.empty():
-                        try:
-                            pre_roll.extend(self._speaker_queue.get_nowait())
-                        except queue.Empty:
-                            break
-                    if (
-                        len(pre_roll) >= JITTER_BUFFER_BYTES
-                        or self._speaker_turn_done.is_set()
-                        or (time.monotonic() - first_chunk_at) >= (JITTER_BUFFER_MS / 1000.0)
-                    ):
+                    pre_roll.extend(item)
+                    if len(pre_roll) >= JITTER_BUFFER_BYTES or (
+                        time.monotonic() - first_chunk_at
+                    ) >= (JITTER_BUFFER_MS / 1000.0):
                         primed = True
                         self._is_playing_audio = True
                         stream.write(bytes(pre_roll))
                         pre_roll.clear()
                 else:
-                    buf = bytearray(chunk)
+                    buf = bytearray(item)
+                    stop_pending = False
+                    flush_pending = False
+                    turn_done_pending = False
                     while not self._speaker_queue.empty():
                         try:
-                            buf.extend(self._speaker_queue.get_nowait())
+                            nxt = self._speaker_queue.get_nowait()
                         except queue.Empty:
                             break
+                        if nxt is _SPEAKER_STOP:
+                            stop_pending = True
+                            break
+                        if nxt is _SPEAKER_FLUSH:
+                            flush_pending = True
+                            break
+                        if nxt is _SPEAKER_TURN_DONE:
+                            turn_done_pending = True
+                            break
+                        if isinstance(nxt, bytes):
+                            buf.extend(nxt)
+                    if flush_pending:
+                        pre_roll.clear()
+                        primed = False
+                        self._is_playing_audio = False
+                        try:
+                            stream.stop_stream()
+                            stream.start_stream()
+                        except Exception:
+                            pass
+                        continue
                     self._is_playing_audio = True
                     stream.write(bytes(buf))
+                    if turn_done_pending:
+                        self._is_playing_audio = False
+                        primed = False
+                        self._half_duplex_hold_until = time.monotonic() + (
+                            HALF_DUPLEX_TAIL_MS / 1000.0
+                        )
+                    if stop_pending:
+                        break
         finally:
             self._is_playing_audio = False
             self._half_duplex_hold_until = time.monotonic() + (

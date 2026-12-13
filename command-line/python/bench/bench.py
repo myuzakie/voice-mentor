@@ -291,6 +291,7 @@ def run_single(
         rss_end = 0.0
         threads_max = 1
         cpu_samples: list[float] = []
+        max_vol_switches = 0
 
         prev = None
         prev_t = t0
@@ -306,6 +307,7 @@ def run_single(
                 rss_peak = max(rss_peak, m["rss_mb"], m["hwm_mb"])
                 rss_end = m["rss_mb"]
                 threads_max = max(threads_max, m["threads"])
+                max_vol_switches = max(max_vol_switches, m["vol_switches"])
                 if prev is not None and (now - prev_t) >= 0.2:
                     dt = now - prev_t
                     dcpu = (m["cpu_ticks"] - prev["cpu_ticks"]) / float(CLK_TCK)
@@ -327,7 +329,7 @@ def run_single(
         if first is not None and prev is not None:
             total_cpu_s = (prev["cpu_ticks"] - first["cpu_ticks"]) / float(CLK_TCK)
             cpu_avg = (total_cpu_s / total_wall) * 100.0
-            wakeups_per_sec = max(0.0, (prev["vol_switches"] - first["vol_switches"]) / total_wall)
+            wakeups_per_sec = max(0.0, (max_vol_switches - first["vol_switches"]) / total_wall)
         else:
             cpu_avg = 0.0
             wakeups_per_sec = 0.0
