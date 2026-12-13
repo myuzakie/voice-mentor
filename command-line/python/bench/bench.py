@@ -164,6 +164,42 @@ def _child_runner(
         worker.start()
         app.exec()
         worker.stop()
+    elif target == "headless":
+        import session_core  # noqa: E402
+
+        assert "PyQt6" not in sys.modules, "PyQt6 tidak boleh dimuat di mode headless"
+        done_evt = __import__("threading").Event()
+
+        def on_status(status: str):
+            nonlocal startup_ms
+            if status == "Connected" and not ready_thread_evt.is_set():
+                startup_ms = (time.monotonic_ns() - t_start_ns) / 1_000_000.0
+                ready_thread_evt.set()
+
+        core = session_core.LiveSessionCore(
+            model=session_core.DEFAULT_MODEL,
+            callbacks=session_core.SessionCallbacks(on_status=on_status),
+            half_duplex=False,
+            no_noise=True,
+        )
+        core.start()
+        ready_thread_evt.wait(timeout=10.0)
+        try:
+            if scenario == "S1_startup":
+                pass
+            elif scenario == "S2_idle":
+                done_evt.wait(timeout=idle_seconds)
+            elif scenario == "S3_mic_active":
+                core.set_mic_enabled(True)
+                done_evt.wait(timeout=mic_seconds)
+            elif scenario == "S4_conversation":
+                for turn_idx in range(1, 6):
+                    core.send_text_message(f"Jelaskan struktur repo giliran {turn_idx}")
+                    deadline = time.perf_counter() + 10.0
+                    while tracker.turns_completed < turn_idx and time.perf_counter() < deadline:
+                        time.sleep(0.02)
+        finally:
+            core.stop(allow_force_exit=False)
     else:
         import voice_mentor  # noqa: E402
 
@@ -375,7 +411,7 @@ def summarize_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark offline voice-mentor")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--target", choices=["gui", "cli", "both"], default="both")
+    parser.add_argument("--target", choices=["gui", "cli", "headless", "both"], default="both")
     parser.add_argument("--scenario", default="all")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--idle-seconds", type=float, default=60.0)
@@ -422,7 +458,11 @@ def main() -> None:
     }
 
     for tgt in targets:
-        mod = "floating_voice_mentor" if tgt == "gui" else "voice_mentor"
+        mod = {
+            "gui": "floating_voice_mentor",
+            "cli": "voice_mentor",
+            "headless": "session_core",
+        }[tgt]
         report["importtime"][tgt] = measure_importtime(mod, top_n=15)
         report["results"][tgt] = {}
         for sc in scenarios:

@@ -1,21 +1,9 @@
 import argparse
-import array
-import asyncio
-from datetime import datetime
-import json
-import math
 import os
 from pathlib import Path
-import queue
 import signal
 import sys
-import threading
-import time
-import traceback
 
-from google import genai
-from google.genai import types
-import pyaudio
 from PyQt6.QtCore import (
     QEasingCurve,
     QObject,
@@ -37,7 +25,6 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMenu,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSystemTrayIcon,
@@ -46,23 +33,28 @@ from PyQt6.QtWidgets import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import voice_mentor  # noqa: E402
+import session_core  # noqa: E402
 
-DEFAULT_MODEL = voice_mentor.MODEL
+DEFAULT_MODEL = session_core.DEFAULT_MODEL
+FORMAT = session_core.FORMAT
+CHANNELS = session_core.CHANNELS
+SEND_SAMPLE_RATE = session_core.SEND_SAMPLE_RATE
+RECEIVE_SAMPLE_RATE = session_core.RECEIVE_SAMPLE_RATE
+CHUNK_SIZE = session_core.CHUNK_SIZE
 
-FORMAT = voice_mentor.FORMAT
-CHANNELS = voice_mentor.CHANNELS
-SEND_SAMPLE_RATE = voice_mentor.SEND_SAMPLE_RATE
-RECEIVE_SAMPLE_RATE = voice_mentor.RECEIVE_SAMPLE_RATE
-CHUNK_SIZE = voice_mentor.CHUNK_SIZE
+HALF_DUPLEX_TAIL_MS = session_core.HALF_DUPLEX_TAIL_MS
+BARGE_IN_GATE_ENABLED = session_core.BARGE_IN_GATE_ENABLED
+BARGE_IN_LEVEL_THRESHOLD = session_core.BARGE_IN_LEVEL_THRESHOLD
+PLAYBACK_FRAMES_PER_BUFFER = session_core.PLAYBACK_FRAMES_PER_BUFFER
+JITTER_BUFFER_MS = session_core.JITTER_BUFFER_MS
+JITTER_BUFFER_BYTES = session_core.JITTER_BUFFER_BYTES
+DEBUG_LOG_PATH = session_core.DEBUG_LOG_PATH
+SETTINGS_PATH = session_core.SETTINGS_PATH
 
-HALF_DUPLEX_TAIL_MS = 600
-BARGE_IN_GATE_ENABLED = True
-BARGE_IN_LEVEL_THRESHOLD = 0.08
-PLAYBACK_FRAMES_PER_BUFFER = 2048
-JITTER_BUFFER_MS = 150
-JITTER_BUFFER_BYTES = int(RECEIVE_SAMPLE_RATE * 2 * JITTER_BUFFER_MS / 1000)
-DEBUG_LOG_PATH = Path.home() / ".cache" / "voice-mentor.log"
+_load_settings = session_core._load_settings
+_save_settings = session_core._save_settings
+_resample_pcm16 = session_core._resample_pcm16
+_compute_pcm16_level = session_core._compute_pcm16_level
 
 THEME = {
     "panel_width": 420,
@@ -97,67 +89,6 @@ THEME = {
 }
 
 
-SETTINGS_PATH = Path.home() / ".config" / "voice-mentor" / "settings.json"
-
-
-def _load_settings() -> dict:
-    try:
-        if SETTINGS_PATH.is_file():
-            data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data
-    except Exception:
-        pass
-    return {}
-
-
-def _save_settings(updates: dict) -> None:
-    try:
-        current = _load_settings()
-        current.update(updates)
-        SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        SETTINGS_PATH.write_text(json.dumps(current, indent=2), encoding="utf-8")
-    except Exception:
-        pass
-
-
-def _resample_pcm16(data: bytes, src_rate: int, dst_rate: int) -> bytes:
-    """Resample buffer PCM 16-bit mono dari src_rate ke dst_rate dengan interpolasi linear."""
-    if src_rate == dst_rate or src_rate <= 0 or dst_rate <= 0 or len(data) < 2:
-        return data
-    samples = array.array("h")
-    samples.frombytes(data[: len(data) - (len(data) % 2)])
-    n_in = len(samples)
-    if n_in < 2:
-        return data
-    n_out = max(1, int(round(n_in * dst_rate / src_rate)))
-    out = array.array("h")
-    ratio = (n_in - 1) / max(1, n_out - 1)
-    for i in range(n_out):
-        pos = i * ratio
-        idx = int(pos)
-        frac = pos - idx
-        if idx + 1 < n_in:
-            val = samples[idx] * (1.0 - frac) + samples[idx + 1] * frac
-        else:
-            val = samples[idx]
-        out.append(max(-32768, min(32767, int(round(val)))))
-    return out.tobytes()
-
-
-def _compute_pcm16_level(data: bytes) -> float:
-    """Hitung level RMS ternormalisasi (0.0 - 1.0) dari buffer PCM 16-bit signed."""
-    if len(data) < 2:
-        return 0.0
-    samples = array.array("h")
-    samples.frombytes(data[: len(data) - (len(data) % 2)])
-    if not samples:
-        return 0.0
-    sum_sq = sum(s * s for s in samples)
-    rms = math.sqrt(sum_sq / len(samples))
-    return min(1.0, rms / 8000.0)
-
-
 class MentorBridge(QObject):
     status_changed = pyqtSignal(str)
     error_occurred = pyqtSignal(str)
@@ -168,8 +99,8 @@ class MentorBridge(QObject):
     typing_changed = pyqtSignal(bool)
 
 
-class LiveSessionWorker:
-    """Menjalankan sesi Gemini Live API di background asyncio loop."""
+class LiveSessionWorker(session_core.LiveSessionCore):
+    """Adapter Qt untuk LiveSessionCore (menghubungkan callback ke MentorBridge)."""
 
     def __init__(
         self,
@@ -180,510 +111,24 @@ class LiveSessionWorker:
         no_noise: bool = False,
         debug: bool = False,
     ):
-        self.model = model
         self.bridge = bridge
-        self.input_device_spec = input_device_spec
-        self.half_duplex = half_duplex
-        self.no_noise = no_noise
-        self.debug = debug
-
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._thread: threading.Thread | None = None
-        self._stop_event = threading.Event()
-        self._mic_enabled = False
-        self._is_playing_audio = False
-        self._half_duplex_hold_until = 0.0
-        self._mic_peak = 0.0
-        self._requested_device_index: int | None = None
-        self.active_device_index: int | None = None
-        self.active_device_name: str | None = None
-        self._session = None
-        self._speaker_queue: queue.Queue[bytes] = queue.Queue()
-        self._speaker_flush_event = threading.Event()
-        self._speaker_turn_done = threading.Event()
-        self._speaker_thread: threading.Thread | None = None
-        self._reset_mentor_bubble = False
-        self._pya: pyaudio.PyAudio | None = None
-
-    def _debug_log(self, message: str) -> None:
-        if not self.debug:
-            return
-        try:
-            DEBUG_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-            with DEBUG_LOG_PATH.open("a", encoding="utf-8") as fh:
-                fh.write(f"[{ts}] {message}\n")
-        except Exception:
-            pass
-
-    def set_half_duplex(self, enabled: bool) -> None:
-        self.half_duplex = enabled
-        self._half_duplex_hold_until = 0.0
-        _save_settings({"half_duplex": enabled})
-
-    def start(self):
-        if self._thread and self._thread.is_alive():
-            return
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run_thread, daemon=True)
-        self._thread.start()
-
-    def stop(self):
-        self._mic_enabled = False
-        self._mic_peak = 0.0
-        self.bridge.mic_level_changed.emit(0.0, 0.0)
-        self._stop_event.set()
-        if self._loop and self._loop.is_running():
-            self._loop.call_soon_threadsafe(self._cancel_all_tasks)
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
-        self._terminate_pya()
-        if self._thread and self._thread.is_alive():
-            os._exit(0)
-
-    def _terminate_pya(self):
-        if self._pya is not None:
-            try:
-                with voice_mentor.suppress_audio_stderr(self.no_noise):
-                    self._pya.terminate()
-            except Exception:
-                pass
-            self._pya = None
-
-    def _cancel_all_tasks(self):
-        if not self._loop:
-            return
-        for task in asyncio.all_tasks(self._loop):
-            task.cancel()
-
-    def set_mic_enabled(self, enabled: bool):
-        self._mic_enabled = enabled
-        self.bridge.mic_state_changed.emit(enabled)
-        if not enabled:
-            self._mic_peak = 0.0
-            self.bridge.mic_level_changed.emit(0.0, 0.0)
-
-    def list_input_devices(self) -> list[tuple[int, str]]:
-        """Kembalikan daftar (index, name) untuk semua device input (maxInputChannels > 0)."""
-        pya = self._pya
-        temp_pya = None
-        if pya is None:
-            with voice_mentor.suppress_audio_stderr(self.no_noise):
-                temp_pya = pyaudio.PyAudio()
-            pya = temp_pya
-        try:
-            devices = []
-            for idx in range(pya.get_device_count()):
-                info = pya.get_device_info_by_index(idx)
-                if int(info.get("maxInputChannels", 0)) > 0:
-                    devices.append((idx, str(info.get("name", f"Device {idx}"))))
-            return devices
-        finally:
-            if temp_pya is not None:
-                try:
-                    with voice_mentor.suppress_audio_stderr(self.no_noise):
-                        temp_pya.terminate()
-                except Exception:
-                    pass
-
-    def _resolve_input_device(self) -> int | None:
-        assert self._pya is not None
-        devices = self.list_input_devices()
-        if not devices:
-            self.bridge.error_occurred.emit("Tidak ada device input mikrofon yang terdeteksi.")
-            return None
-
-        if self._requested_device_index is not None:
-            for idx, name in devices:
-                if idx == self._requested_device_index:
-                    self.active_device_index = idx
-                    self.active_device_name = name
-                    return idx
-
-        spec = self.input_device_spec
-        if spec is not None:
-            spec_str = spec.strip()
-            if spec_str.lstrip("-").isdigit():
-                wanted_idx = int(spec_str)
-                for idx, name in devices:
-                    if idx == wanted_idx:
-                        self.active_device_index = idx
-                        self.active_device_name = name
-                        self._requested_device_index = idx
-                        return idx
-            else:
-                needle = spec_str.lower()
-                for idx, name in devices:
-                    if needle in name.lower():
-                        self.active_device_index = idx
-                        self.active_device_name = name
-                        self._requested_device_index = idx
-                        return idx
-
-            avail = "\n".join(f"  [{i}] {n}" for i, n in devices)
-            self.bridge.error_occurred.emit(
-                f"Device input '{spec}' tidak ditemukan.\nDevice input tersedia:\n{avail}"
-            )
-            return None
-
-        saved_name = _load_settings().get("input_device_name")
-        if isinstance(saved_name, str) and saved_name.strip():
-            for idx, name in devices:
-                if name == saved_name:
-                    self.active_device_index = idx
-                    self.active_device_name = name
-                    self._requested_device_index = idx
-                    return idx
-            for idx, name in devices:
-                if saved_name.lower() in name.lower():
-                    self.active_device_index = idx
-                    self.active_device_name = name
-                    self._requested_device_index = idx
-                    return idx
-
-        default_info = self._pya.get_default_input_device_info()
-        idx = int(default_info["index"])
-        self.active_device_index = idx
-        self.active_device_name = str(default_info.get("name", f"Device {idx}"))
-        self._requested_device_index = idx
-        return idx
-
-    def switch_input_device(self, index: int, name: str) -> None:
-        self._requested_device_index = index
-        self.active_device_index = index
-        self.active_device_name = name
-        self._mic_peak = 0.0
-        _save_settings({"input_device_name": name})
-
-    def send_text_message(self, text: str):
-        text = text.strip()
-        if not text:
-            return
-        if not self._loop or not self._session:
-            self.bridge.error_occurred.emit("Belum terhubung ke sesi Gemini Live. Klik Reconnect terlebih dahulu.")
-            return
-        self._reset_mentor_bubble = True
-        self.bridge.append_bubble.emit("user", text)
-        self.bridge.typing_changed.emit(True)
-        asyncio.run_coroutine_threadsafe(
-            self._session.send_realtime_input(text=text),
-            self._loop,
+        callbacks = session_core.SessionCallbacks(
+            on_status=bridge.status_changed.emit,
+            on_error=bridge.error_occurred.emit,
+            on_bubble=bridge.append_bubble.emit,
+            on_mentor_delta=bridge.stream_mentor_delta.emit,
+            on_mic_state=bridge.mic_state_changed.emit,
+            on_mic_level=bridge.mic_level_changed.emit,
+            on_typing=bridge.typing_changed.emit,
         )
-
-    def _run_thread(self):
-        self._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._loop)
-        try:
-            with voice_mentor.suppress_audio_stderr(self.no_noise):
-                self._pya = pyaudio.PyAudio()
-            self._loop.run_until_complete(self._main_async())
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            if sys.stderr is not None:
-                try:
-                    traceback.print_exc()
-                except Exception:
-                    pass
-            full_err = f"{type(exc).__name__}: {exc}"
-            self.bridge.error_occurred.emit(full_err)
-            self.bridge.append_bubble.emit("tool", f"Koneksi/sesi error:\n{traceback.format_exc().strip()}")
-        finally:
-            self._terminate_pya()
-            try:
-                self._loop.close()
-            except Exception:
-                pass
-            self._loop = None
-            self.bridge.status_changed.emit("Disconnected")
-
-    async def _main_async(self):
-        if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
-            self.bridge.error_occurred.emit(
-                "GEMINI_API_KEY belum diatur. Tambahkan GEMINI_API_KEY di ~/.config/voice-mentor/env lalu klik Reconnect."
-            )
-            return
-
-        client = genai.Client(http_options={"api_version": "v1beta"})
-        config = voice_mentor.build_config()
-        while not self._speaker_queue.empty():
-            try:
-                self._speaker_queue.get_nowait()
-            except queue.Empty:
-                break
-        self._speaker_flush_event.clear()
-        self._speaker_turn_done.clear()
-
-        self.bridge.error_occurred.emit("")
-        self.bridge.status_changed.emit("Connecting...")
-        async with client.aio.live.connect(model=self.model, config=config) as session:
-            self._session = session
-            self.bridge.status_changed.emit("Connected")
-
-            self._speaker_thread = threading.Thread(
-                target=self._speaker_thread_fn, daemon=True
-            )
-            self._speaker_thread.start()
-
-            tasks = [
-                asyncio.create_task(self._mic_loop(session)),
-                asyncio.create_task(self._receive_loop(session)),
-            ]
-            try:
-                await asyncio.gather(*tasks)
-            finally:
-                for t in tasks:
-                    t.cancel()
-                self._session = None
-                self._speaker_flush_event.set()
-                if self._speaker_thread and self._speaker_thread.is_alive():
-                    self._speaker_thread.join(timeout=1.5)
-                self._speaker_thread = None
-
-    async def _mic_loop(self, session):
-        assert self._pya is not None
-        while not self._stop_event.is_set():
-            dev_idx = self._resolve_input_device()
-            if dev_idx is None:
-                await asyncio.sleep(0.25)
-                continue
-
-            stream = None
-            stream_rate = SEND_SAMPLE_RATE
-            try:
-                with voice_mentor.suppress_audio_stderr(self.no_noise):
-                    try:
-                        stream = await asyncio.to_thread(
-                            self._pya.open,
-                            format=FORMAT,
-                            channels=CHANNELS,
-                            rate=SEND_SAMPLE_RATE,
-                            input=True,
-                            input_device_index=dev_idx,
-                            frames_per_buffer=CHUNK_SIZE,
-                        )
-                    except Exception:
-                        dev_info = self._pya.get_device_info_by_index(dev_idx)
-                        stream_rate = max(8000, int(round(dev_info.get("defaultSampleRate", SEND_SAMPLE_RATE))))
-                        stream = await asyncio.to_thread(
-                            self._pya.open,
-                            format=FORMAT,
-                            channels=CHANNELS,
-                            rate=stream_rate,
-                            input=True,
-                            input_device_index=dev_idx,
-                            frames_per_buffer=CHUNK_SIZE,
-                        )
-            except Exception as exc:
-                self.bridge.error_occurred.emit(
-                    f"Gagal membuka stream mikrofon ({self.active_device_name or dev_idx}): {exc}"
-                )
-                while not self._stop_event.is_set() and self._requested_device_index == dev_idx:
-                    await asyncio.sleep(0.25)
-                continue
-
-            try:
-                while not self._stop_event.is_set() and self._requested_device_index == dev_idx:
-                    data = await asyncio.to_thread(
-                        stream.read, CHUNK_SIZE, exception_on_overflow=False
-                    )
-                    if not self._mic_enabled:
-                        self._mic_peak *= 0.85
-                        self.bridge.mic_level_changed.emit(0.0, self._mic_peak)
-                        await asyncio.sleep(0.02)
-                        continue
-
-                    output_active = self._is_playing_audio or not self._speaker_queue.empty()
-                    if self.half_duplex:
-                        if output_active or time.monotonic() < self._half_duplex_hold_until:
-                            self._mic_peak *= 0.85
-                            self.bridge.mic_level_changed.emit(0.0, self._mic_peak)
-                            continue
-
-                    send_data = _resample_pcm16(data, stream_rate, SEND_SAMPLE_RATE)
-                    level = _compute_pcm16_level(send_data)
-                    if (
-                        not self.half_duplex
-                        and BARGE_IN_GATE_ENABLED
-                        and output_active
-                        and level < BARGE_IN_LEVEL_THRESHOLD
-                    ):
-                        self._mic_peak *= 0.85
-                        self.bridge.mic_level_changed.emit(0.0, self._mic_peak)
-                        continue
-
-                    self._mic_peak = max(level, self._mic_peak * 0.92)
-                    self.bridge.mic_level_changed.emit(level, self._mic_peak)
-                    await session.send_realtime_input(
-                        audio={"data": send_data, "mime_type": "audio/pcm"}
-                    )
-            finally:
-                try:
-                    stream.stop_stream()
-                    stream.close()
-                except Exception:
-                    pass
-
-    async def _receive_loop(self, session):
-        started_mentor_bubble = False
-        marked_interrupted = False
-
-        while not self._stop_event.is_set():
-            async for response in session.receive():
-                if self._reset_mentor_bubble:
-                    started_mentor_bubble = False
-                    marked_interrupted = False
-                    self._reset_mentor_bubble = False
-
-                tool_call = getattr(response, "tool_call", None)
-                if tool_call and getattr(tool_call, "function_calls", None):
-                    self.bridge.typing_changed.emit(True)
-                    fn_responses = []
-                    for fc in tool_call.function_calls:
-                        args = dict(fc.args or {})
-                        self.bridge.append_bubble.emit("tool", f"{fc.name}({args})")
-                        fn = voice_mentor.TOOL_MAP.get(fc.name)
-                        if fn is None:
-                            res = {"error": f"Tool '{fc.name}' tidak dikenal."}
-                        else:
-                            try:
-                                res = await asyncio.to_thread(fn, **args)
-                            except Exception as exc:
-                                res = {"error": f"Gagal menjalankan {fc.name}: {exc}"}
-                        fn_responses.append(
-                            types.FunctionResponse(
-                                id=fc.id,
-                                name=fc.name,
-                                response={"result": res},
-                            )
-                        )
-                    await session.send_tool_response(function_responses=fn_responses)
-
-                sc = getattr(response, "server_content", None)
-                if not sc:
-                    continue
-
-                if getattr(sc, "interrupted", False):
-                    qsize = self._speaker_queue.qsize()
-                    self._debug_log(f"event=interrupted output_queue_size={qsize}")
-                    while not self._speaker_queue.empty():
-                        try:
-                            self._speaker_queue.get_nowait()
-                        except queue.Empty:
-                            break
-                    self._speaker_flush_event.set()
-                    if started_mentor_bubble and not marked_interrupted:
-                        self.bridge.stream_mentor_delta.emit(" …")
-                        marked_interrupted = True
-                    self.bridge.typing_changed.emit(False)
-
-                if sc.model_turn:
-                    for part in sc.model_turn.parts:
-                        if part.inline_data and isinstance(part.inline_data.data, bytes):
-                            self._speaker_turn_done.clear()
-                            self._speaker_queue.put_nowait(part.inline_data.data)
-
-                if sc.output_transcription and sc.output_transcription.text:
-                    txt = sc.output_transcription.text
-                    self.bridge.typing_changed.emit(False)
-                    if not started_mentor_bubble:
-                        self.bridge.append_bubble.emit("mentor", "")
-                        started_mentor_bubble = True
-                        marked_interrupted = False
-                    self.bridge.stream_mentor_delta.emit(txt)
-
-                if sc.turn_complete:
-                    qsize = self._speaker_queue.qsize()
-                    self._debug_log(f"event=turn_complete output_queue_size={qsize}")
-                    self._speaker_turn_done.set()
-                    started_mentor_bubble = False
-                    marked_interrupted = False
-                    self.bridge.typing_changed.emit(False)
-
-    def _speaker_thread_fn(self):
-        assert self._pya is not None
-        with voice_mentor.suppress_audio_stderr(self.no_noise):
-            stream = self._pya.open(
-                format=FORMAT,
-                channels=CHANNELS,
-                rate=RECEIVE_SAMPLE_RATE,
-                output=True,
-                frames_per_buffer=PLAYBACK_FRAMES_PER_BUFFER,
-            )
-        pre_roll = bytearray()
-        primed = False
-        first_chunk_at = 0.0
-        try:
-            while not self._stop_event.is_set() and self._session is not None:
-                if self._speaker_flush_event.is_set():
-                    self._speaker_flush_event.clear()
-                    pre_roll.clear()
-                    primed = False
-                    self._is_playing_audio = False
-                    while not self._speaker_queue.empty():
-                        try:
-                            self._speaker_queue.get_nowait()
-                        except queue.Empty:
-                            break
-                    try:
-                        stream.stop_stream()
-                        stream.start_stream()
-                    except Exception:
-                        pass
-                    continue
-
-                try:
-                    chunk = self._speaker_queue.get(timeout=0.04)
-                except queue.Empty:
-                    if primed and self._is_playing_audio:
-                        self._is_playing_audio = False
-                        primed = False
-                        self._half_duplex_hold_until = time.monotonic() + (HALF_DUPLEX_TAIL_MS / 1000.0)
-                    elif pre_roll and (
-                        self._speaker_turn_done.is_set()
-                        or (time.monotonic() - first_chunk_at) >= (JITTER_BUFFER_MS / 1000.0)
-                    ):
-                        primed = True
-                        self._is_playing_audio = True
-                        stream.write(bytes(pre_roll))
-                        pre_roll.clear()
-                    continue
-
-                if not primed:
-                    if not pre_roll:
-                        first_chunk_at = time.monotonic()
-                    pre_roll.extend(chunk)
-                    while not self._speaker_queue.empty():
-                        try:
-                            pre_roll.extend(self._speaker_queue.get_nowait())
-                        except queue.Empty:
-                            break
-                    if (
-                        len(pre_roll) >= JITTER_BUFFER_BYTES
-                        or self._speaker_turn_done.is_set()
-                        or (time.monotonic() - first_chunk_at) >= (JITTER_BUFFER_MS / 1000.0)
-                    ):
-                        primed = True
-                        self._is_playing_audio = True
-                        stream.write(bytes(pre_roll))
-                        pre_roll.clear()
-                else:
-                    buf = bytearray(chunk)
-                    while not self._speaker_queue.empty():
-                        try:
-                            buf.extend(self._speaker_queue.get_nowait())
-                        except queue.Empty:
-                            break
-                    self._is_playing_audio = True
-                    stream.write(bytes(buf))
-        finally:
-            self._is_playing_audio = False
-            self._half_duplex_hold_until = time.monotonic() + (HALF_DUPLEX_TAIL_MS / 1000.0)
-            try:
-                stream.stop_stream()
-                stream.close()
-            except Exception:
-                pass
+        super().__init__(
+            model=model,
+            callbacks=callbacks,
+            input_device_spec=input_device_spec,
+            half_duplex=half_duplex,
+            no_noise=no_noise,
+            debug=debug,
+        )
 
 
 def _draw_mascot(painter: QPainter, size: int) -> None:
