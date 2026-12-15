@@ -8,17 +8,17 @@ Direktori lain (`gemini-live-*`) adalah contoh upstream; jangan diubah oleh peke
 
 | File | Peran | Boleh import PyQt6? |
 |---|---|---|
-| `tools.py` | Konstanta repo, guard keamanan path, `list_repo_files`/`read_repo_file`, `TOOL_MAP`, `build_config()`, `suppress_audio_stderr` | Tidak |
-| `session_core.py` | `LiveSessionCore`: sesi Live API, loop mic, receive, thread speaker, settings. Entrypoint headless (`python session_core.py`) | **Tidak** (dijaga test) |
+| `tools.py` | Root repo dinamis (`REPO_ROOT`, `set_repo_root`, `--repo`), guard keamanan path, `list_repo_files`/`read_repo_file`/`search_code`, `TOOL_MAP`, `build_config()`, `suppress_audio_stderr` | Tidak |
+| `session_core.py` | `LiveSessionCore`: sesi Live API, loop mic, receive, thread speaker, settings. `main()` = entrypoint CLI tunggal + `shutdown()` | **Tidak** (dijaga test) |
 | `ide_bridge.py` | Tool navigasi IDE + klien socket overlay (read/navigate only) | Tidak |
 | `overlay.py` | Proses overlay terpisah (PyQt6), menerima JSON-lines lewat Unix socket | Ya (proses sendiri) |
 | `floating_voice_mentor.py` | GUI. Hanya adapter: `LiveSessionWorker` membungkus core, callback -> sinyal Qt (`MentorBridge`) | Ya |
-| `voice_mentor.py` | CLI asyncio lama (kompatibilitas). Re-export dari `tools.py` | Tidak |
+| `voice_mentor.py` | Pembungkus tipis: `session_core.main(mic_on=True)`. Tidak boleh punya loop audio sendiri | Tidak |
 | `main.py`, `translate.py` | Contoh upstream, tidak disentuh | Tidak |
 | `bench/` | Benchmark offline deterministik (`fake_live.py` = Live & PyAudio palsu), `budget.json`, `BASELINE.md` | Tidak |
 | `test_*.py` | Test unit & regresi perilaku (`unittest`) | Tidak |
 
-Aliran: GUI/CLI -> `session_core.LiveSessionCore` -> `tools` (+ `ide_bridge` -> `overlay`).
+Satu pipeline audio untuk CLI dan GUI. Aliran: GUI/CLI -> `session_core.LiveSessionCore` -> `tools` (+ `ide_bridge` -> `overlay`).
 Dependensi hanya boleh mengalir ke bawah pada tabel itu; `tools`/`session_core` tidak boleh
 mengimpor GUI.
 
@@ -58,20 +58,30 @@ mengimpor GUI.
     `EXCLUDED_PARTS` selalu ditolak.
 12. Tool IDE hanya **membaca & menavigasi**; tidak pernah menulis file. Argumen dari model
     divalidasi sebelum dipakai (path lewat guard di atas, callout dibatasi 7 kata/60 karakter).
-13. Jangan mencetak/mencatat `GEMINI_API_KEY`. Jangan membaca `.env*` di repo ini.
+13. Root repo: `--repo` > env `MENTOR_REPO_ROOT` > direktori kerja. Jangan menulis path proyek
+    di kode. `search_code`/`list_repo_files` memakai walker yang sama (`_iter_repo_files`) sehingga
+    guard (`EXCLUDED_PARTS` termasuk build/.venv/node_modules, symlink, `.env*`, kunci) tidak
+    bisa terlewat; keluaran dibatasi (150 file, 50 hasil, 160 karakter/baris, file <512 KB, biner dilewati).
+14. Jangan mencetak/mencatat `GEMINI_API_KEY`. Jangan membaca `.env*` di repo ini.
 
 ### Konkurensi & shutdown
-14. Shutdown harus bersih tanpa `os._exit`: `stop()` -> set event, sentinel, `join(timeout)`,
-    `_terminate_pya()`. `used_force_exit` harus tetap `False` pada jalur normal (dites).
-15. Error di thread/loop dilaporkan lewat `on_error`/`on_bubble`, tidak ditelan diam-diam, kecuali
+15. Shutdown harus bersih tanpa `os._exit`. Urutan wajib (`session_core.shutdown`): abaikan
+    SIGINT/SIGTERM -> `core.stop()` (set event, sentinel, `join`, stream ditutup, lalu
+    `pa.terminate()`) -> `ide_bridge.stop_overlay()`. `used_force_exit` harus `False` di jalur
+    normal. Dua aturan PortAudio (penyebab segfault saat Ctrl+C):
+    - Jangan `close()` stream mic selagi thread lain di dalam `stream.read` -> semua read/close
+      lewat `_mic_stream_lock`.
+    - Jangan `pa.terminate()` selagi thread speaker hidup (`_terminate_pya` melewatinya).
+    GUI: SIGINT/SIGTERM -> `app.quit()`, `_cleanup` mengabaikan sinyal berikutnya.
+16. Error di thread/loop dilaporkan lewat `on_error`/`on_bubble`, tidak ditelan diam-diam, kecuali
     cleanup best-effort (`except Exception: pass` hanya di blok cleanup stream/socket).
 
 ### Gaya
-16. Python 3.12+ (butuh `math.sumprod`; dev: 3.14; README contoh upstream masih menyebut 3.11), type hint modern (`X | None`), `from __future__` tidak perlu.
-17. Docstring/komentar kode dalam bahasa Inggris atau Indonesia mengikuti file yang ada; jangan
+17. Python 3.12+ (butuh `math.sumprod`; dev: 3.14; README contoh upstream masih menyebut 3.11), type hint modern (`X | None`), `from __future__` tidak perlu.
+18. Docstring/komentar kode dalam bahasa Inggris atau Indonesia mengikuti file yang ada; jangan
     campur dalam satu file. Komentar hanya untuk "mengapa", bukan "apa".
-18. Jalan pintas yang sengaja diambil diberi komentar `shortcut: <batas>, <kapan di-upgrade>`.
-19. Jangan refactor di luar lingkup tugas; jangan menambah dependensi untuk beberapa baris kode.
+19. Jalan pintas yang sengaja diambil diberi komentar `shortcut: <batas>, <kapan di-upgrade>`.
+20. Jangan refactor di luar lingkup tugas; jangan menambah dependensi untuk beberapa baris kode.
 
 ## 3. Verifikasi (jalankan sebelum commit)
 
@@ -87,15 +97,15 @@ Perubahan di area tertentu minimal harus menambah/menjalankan test terkait:
 
 | Area diubah | Test yang relevan |
 |---|---|
-| Loop mic / speaker / interupsi / shutdown | `test_session_core.py` |
-| Tool, guard path, config | `test_voice_mentor.py` |
+| Loop mic / speaker / interupsi / shutdown / cap tool call | `test_session_core.py` |
+| Tool, guard path, `search_code`, `--repo`, urutan shutdown | `test_voice_mentor.py` |
 | Navigasi IDE / overlay | `test_ide_bridge.py` |
 | Widget GUI | Smoke manual: `QT_QPA_PLATFORM=offscreen` + bench `--target gui` |
 
 Benchmark penuh (60 detik/skenario, 5 putaran) untuk klaim performa:
 
 ```bash
-python command-line/python/bench/bench.py --target both            # GUI & CLI
+python command-line/python/bench/bench.py --target both            # GUI & headless (CLI = headless)
 python command-line/python/bench/bench.py --target headless --budget command-line/python/bench/budget.json
 command-line/python/bench/live.sh                                  # sesi nyata (butuh GEMINI_API_KEY)
 ```
@@ -132,19 +142,40 @@ dengan hasil bench yang bisa direproduksi.
 
 - **Bench `--quick` berisik.** Window pendek memuat ekor startup; jangan menyimpulkan regresi
   dari satu run. Ulangi 3x atau jalankan bench penuh.
-- **`voice_mentor.py` memiliki loop audio sendiri** (asyncio, tanpa jitter buffer/barge-in). Itu
-  disengaja demi kompatibilitas; fitur baru masuk ke `session_core.py`. Menyatukan keduanya adalah
-  pekerjaan terpisah (lihat §7).
-- **`REPO_ROOT` di `tools.py` di-hardcode** ke path lokal. Tes memakai parameter `repo_root`;
-  jangan bergantung pada isi repo target nyata.
+- **CLI tidak lagi mencetak transkripsi suara pengguna** (versi lama mencetak italic); core belum
+  punya callback `on_input_transcript`. Tambahkan di `SessionCallbacks` bila dibutuhkan.
+- **Tes yang mengubah root** harus memakai `patch.object(tools, "REPO_ROOT", ...)`; `set_repo_root` mengubah global.
 - **Hindari `git stash`/`git clean` di sandbox**: ada placeholder file (`.bashrc`, `.idea`, dst.)
   yang bukan milik proyek. Stage file dengan nama eksplisit.
 - Menutup stream mic menambah jeda ~20–50 ms saat mic dinyalakan; ini trade-off yang diterima.
 
-## 7. Backlog yang belum dikerjakan
+## 7. Backlog (hasil audit kesiapan harian, 2026-12-16)
 
-- Satukan `voice_mentor.py` ke `session_core` (hapus loop audio duplikat dan wrapper tool).
-- Pindahkan `REPO_ROOT` ke env/konfigurasi.
-- Lazy import `google.genai` (~270 ms) bila startup UI perlu lebih cepat.
-- Resampler (`_resample_pcm16`) masih loop Python; hanya terpakai bila device tidak mendukung
-  16 kHz. Ganti bila profil sesi nyata menunjukkan itu bottleneck.
+Selesai setelah audit:
+- CLI keluar sendiri (exit 1) bila thread core mati; Ctrl+C/SIGTERM tetap exit 0. Cleanup
+  (`shutdown`) selalu jalan di kedua jalur.
+- Hard cap `MAX_TOOL_CALLS_PER_TURN = 6` di `_receive_loop`: call ke-7+ dalam satu giliran tidak
+  dieksekusi tetapi tetap dibalas error agar model tidak menggantung. Counter reset di
+  `turn_complete` dan `interrupted`.
+
+Prioritas tinggi (belum diperbaiki):
+- **`context_window_compression` belum diset** di `tools.build_config()`; sesi audio panjang
+  tumbuh tanpa batas. Verifikasi nama field di dokumentasi Live API sebelum menambah.
+- Tidak ada auto-reconnect: sesi putus = proses berakhir (GUI: klik Reconnect).
+
+Prioritas sedang:
+- `ide_bridge.send_overlay` (sync socket, timeout 0.3 dtk) dipanggil langsung di event loop pada
+  tiap tool call; bungkus `asyncio.to_thread`.
+- `open_in_ide` memakai `capture_output=True`: bila `openidea --cli` mem-fork IDE yang mewarisi
+  pipe, `run()` menunggu sampai timeout 10 dtk. Pakai `stdout/stderr=DEVNULL` setelah diverifikasi.
+- `search_code` tak punya batas waktu/jumlah file (72 MB tanpa hasil = ~250 ms; repo jauh lebih
+  besar bisa jauh lebih lama). Tambah `SEARCH_MAX_FILES`/deadline.
+- `stop_overlay` tidak `wait()` setelah `kill()`.
+- Callback transkripsi input pengguna di `SessionCallbacks` (fitur CLI lama yang hilang).
+
+Prioritas rendah:
+- Lazy import `google.genai` (~270 ms).
+- `_resample_pcm16` masih loop Python (hanya untuk device non-16 kHz).
+
+Belum terverifikasi (butuh hardware/display nyata): segfault Ctrl+C dengan mic sungguhan,
+siklus hidup `overlay.py` berulang (sandbox menolak `listen` Unix socket), `openidea --cli` asli.
