@@ -17,6 +17,10 @@ PYTHON_DIR = BENCH_DIR.parent
 CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
 
 
+# Lewati ekor startup (import lazy, koneksi) sebelum mengukur CPU steady.
+STEADY_SKIP_S = 5.0
+
+
 def _read_proc_metrics(pid: int) -> dict[str, Any] | None:
     """Baca RSS, HWM, threads, CPU ticks, dan total voluntary_ctxt_switches dari /proc."""
     status_path = Path(f"/proc/{pid}/status")
@@ -306,7 +310,7 @@ def run_single(
                 if rss_init is None:
                     rss_init = m["rss_mb"]
                     first = m
-                if steady_start is None and (now - t0) >= 1.0:
+                if steady_start is None and (now - t0) >= STEADY_SKIP_S:
                     steady_start = m
                     steady_t0 = now
                 rss_peak = max(rss_peak, m["rss_mb"], m["hwm_mb"])
@@ -438,7 +442,7 @@ def main() -> None:
     parser.add_argument("--result-file", default="")
     parser.add_argument("--json-out", default="")
     parser.add_argument("--budget", default="", help="Path ke budget.json untuk validasi batas")
-    parser.add_argument("--quick", action="store_true", help="Mode ringkas: 1 putaran, 5s idle/mic")
+    parser.add_argument("--quick", action="store_true", help="Mode ringkas: 1 putaran, 12s idle, 5s mic")
     args = parser.parse_args()
 
     if args.child:
@@ -453,7 +457,7 @@ def main() -> None:
 
     if args.quick:
         args.runs = 1
-        args.idle_seconds = 5.0
+        args.idle_seconds = 12.0
         args.mic_seconds = 5.0
 
     targets = ["gui", "cli"] if args.target == "both" else [args.target]

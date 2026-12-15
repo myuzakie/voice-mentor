@@ -22,6 +22,7 @@ from google.genai import types
 import pyaudio
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ide_bridge  # noqa: E402
 import tools  # noqa: E402
 
 DEFAULT_MODEL = tools.MODEL
@@ -77,17 +78,16 @@ def _resample_pcm16(data: bytes, src_rate: int, dst_rate: int) -> bytes:
     if n_in < 2:
         return data
     n_out = max(1, int(round(n_in * dst_rate / src_rate)))
-    out = array.array("h")
     ratio = (n_in - 1) / max(1, n_out - 1)
+    last = n_in - 1
+    out = array.array("h")
+    append = out.append
     for i in range(n_out):
         pos = i * ratio
         idx = int(pos)
-        frac = pos - idx
-        if idx + 1 < n_in:
-            val = samples[idx] * (1.0 - frac) + samples[idx + 1] * frac
-        else:
-            val = samples[idx]
-        out.append(max(-32768, min(32767, int(round(val)))))
+        a = samples[idx]
+        # Interpolasi dua sampel int16 tidak pernah keluar rentang, jadi tanpa clamp.
+        append(round(a + (samples[idx + 1] - a) * (pos - idx)) if idx < last else a)
     return out.tobytes()
 
 
@@ -95,12 +95,10 @@ def _compute_pcm16_level(data: bytes) -> float:
     """Hitung level RMS ternormalisasi (0.0 - 1.0) dari buffer PCM 16-bit signed."""
     if len(data) < 2:
         return 0.0
-    samples = array.array("h")
-    samples.frombytes(data[: len(data) - (len(data) % 2)])
+    samples = memoryview(data[: len(data) - (len(data) % 2)]).cast("h")
     if not samples:
         return 0.0
-    sum_sq = sum(s * s for s in samples)
-    rms = math.sqrt(sum_sq / len(samples))
+    rms = math.sqrt(math.sumprod(samples, samples) / len(samples))
     return min(1.0, rms / 8000.0)
 
 
@@ -444,34 +442,41 @@ class LiveSessionCore:
             stream = None
             stream_rate = SEND_SAMPLE_RATE
             t_open = time.perf_counter()
-            try:
+
+            def _open_input_checked(rate_val: int):
                 with tools.suppress_audio_stderr(self.no_noise):
+                    st = self._pya.open(
+                        format=FORMAT,
+                        channels=CHANNELS,
+                        rate=rate_val,
+                        input=True,
+                        input_device_index=dev_idx,
+                        frames_per_buffer=CHUNK_SIZE,
+                    )
+                if self._stop_event.is_set() or not self._mic_enabled:
                     try:
-                        stream = await asyncio.to_thread(
-                            self._pya.open,
-                            format=FORMAT,
-                            channels=CHANNELS,
-                            rate=SEND_SAMPLE_RATE,
-                            input=True,
-                            input_device_index=dev_idx,
-                            frames_per_buffer=CHUNK_SIZE,
-                        )
+                        st.stop_stream()
+                        st.close()
                     except Exception:
-                        dev_info = self._pya.get_device_info_by_index(dev_idx)
-                        stream_rate = max(
-                            8000,
-                            int(round(dev_info.get("defaultSampleRate", SEND_SAMPLE_RATE))),
-                        )
-                        stream = await asyncio.to_thread(
-                            self._pya.open,
-                            format=FORMAT,
-                            channels=CHANNELS,
-                            rate=stream_rate,
-                            input=True,
-                            input_device_index=dev_idx,
-                            frames_per_buffer=CHUNK_SIZE,
-                        )
+                        pass
+                    return None
+                return st
+
+            try:
+                try:
+                    stream = await asyncio.to_thread(_open_input_checked, SEND_SAMPLE_RATE)
+                except Exception:
+                    if self._stop_event.is_set():
+                        break
+                    dev_info = self._pya.get_device_info_by_index(dev_idx)
+                    stream_rate = max(
+                        8000,
+                        int(round(dev_info.get("defaultSampleRate", SEND_SAMPLE_RATE))),
+                    )
+                    stream = await asyncio.to_thread(_open_input_checked, stream_rate)
             except Exception as exc:
+                if self._stop_event.is_set():
+                    break
                 self._emit(
                     "on_error",
                     f"Gagal membuka stream mikrofon ({self.active_device_name or dev_idx}): {exc}",
@@ -479,6 +484,9 @@ class LiveSessionCore:
                 self._mic_wake_event.clear()
                 if not self._stop_event.is_set():
                     await self._mic_wake_event.wait()
+                continue
+
+            if stream is None:
                 continue
 
             self.last_mic_open_ms = (time.perf_counter() - t_open) * 1000.0
@@ -543,6 +551,7 @@ class LiveSessionCore:
                 tool_call = getattr(response, "tool_call", None)
                 if tool_call and getattr(tool_call, "function_calls", None):
                     self._emit("on_typing", True)
+                    ide_bridge.send_overlay({"type": "status", "state": "working"})
                     fn_responses = []
                     for fc in tool_call.function_calls:
                         args = dict(fc.args or {})
@@ -563,6 +572,7 @@ class LiveSessionCore:
                             )
                         )
                     await session.send_tool_response(function_responses=fn_responses)
+                    ide_bridge.send_overlay({"type": "status", "state": "listening"})
 
                 sc = getattr(response, "server_content", None)
                 if not sc:

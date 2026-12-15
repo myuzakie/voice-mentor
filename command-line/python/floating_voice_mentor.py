@@ -33,6 +33,7 @@ from PyQt6.QtWidgets import (
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ide_bridge  # noqa: E402
 import session_core  # noqa: E402
 
 DEFAULT_MODEL = session_core.DEFAULT_MODEL
@@ -553,13 +554,19 @@ class MicLevelBar(QWidget):
         super().__init__(parent)
         self._level = 0.0
         self._peak = 0.0
+        self._pct = (0, 0)
         self.setFixedHeight(5)
         self.setToolTip("Level mic: 0% (peak: 0%)")
 
     def set_levels(self, level: float, peak: float) -> None:
-        self._level = max(0.0, min(1.0, level))
-        self._peak = max(0.0, min(1.0, peak))
-        self.setToolTip(f"Level mic: {int(self._level * 100)}% (peak: {int(self._peak * 100)}%)")
+        level = max(0.0, min(1.0, level))
+        peak = max(0.0, min(1.0, peak))
+        pct = (int(level * 100), int(peak * 100))
+        if pct == self._pct:  # hindari setToolTip + repaint untuk perubahan tak terlihat
+            return
+        self._pct = pct
+        self._level, self._peak = level, peak
+        self.setToolTip(f"Level mic: {pct[0]}% (peak: {pct[1]}%)")
         self.update()
 
     def paintEvent(self, _event):
@@ -1084,6 +1091,7 @@ def main():
     QLocalServer.removeServer(server_name)
     ipc_server = QLocalServer(app)
     ipc_server.listen(server_name)
+    overlay_proc = ide_bridge.ensure_overlay()
 
     saved_half_duplex = bool(_load_settings().get("half_duplex", False))
     effective_half_duplex = True if args.half_duplex else saved_half_duplex
@@ -1148,6 +1156,7 @@ def main():
             tray_icon.hide()
         ipc_server.close()
         worker.stop()
+        ide_bridge.stop_overlay(overlay_proc)
 
     app.aboutToQuit.connect(_cleanup)
     worker.start()
