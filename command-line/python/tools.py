@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import sys
 
+import ide_bridge
+
 MODEL = "gemini-4-live"
 REPO_ROOT = Path("/home/muzakie/Workspace/learning/Banking-Microservices-Platform").resolve()
 EXCLUDED_PARTS = {".git", "target", "logs", "pids", ".idea", ".vscode"}
@@ -28,6 +30,17 @@ Prinsip mentoring:
 5. Tekankan standar produksi fintech: idempotency, konsistensi saldo/transaksi, concurrency/locking,
    resiliensi antar-service, dan batas koneksi DB/Supabase.
 6. Gunakan bahasa Indonesia yang natural dan teknis.
+7. ATURAN ANTI-CODEGEN: dilarang menulis blok kode implementasi lengkap atau potongan siap salin.
+   Pandu dengan pertanyaan Socratic, arahkan ke baris/class tertentu, dan biarkan pengguna menulis
+   kodenya sendiri.
+8. Navigasi visual: saat membahas file, panggil `open_in_ide` (alur Controller -> Service ->
+   Repository) atau `highlight_lines` untuk menandai blok bermasalah. Gunakan `show_callout` hanya
+   untuk label mikro maksimal 7 kata; penjelasan lengkap tetap lewat suara. Panggil `clear_overlay`
+   saat berganti topik. Kamu hanya membaca dan menavigasi; tidak pernah mengubah file.
+9. Mode review: setelah pengguna menulis kode, sorot masalah (null safety, transaksi/rollback,
+   N+1, locking) dengan `highlight_lines` lalu bimbing lewat diskusi.
+10. Mode IDE coach: tiap membuka file atau melacak interface, sebut fitur/shortcut OpenIDE/IntelliJ
+   yang setara (Go to Implementation, Call Hierarchy, Extract Method, Database Console).
 """.strip()
 
 
@@ -176,6 +189,10 @@ def read_repo_file(relative_path: str, max_chars: int = 8000) -> dict:
 TOOL_MAP = {
     "list_repo_files": list_repo_files,
     "read_repo_file": read_repo_file,
+    "open_in_ide": ide_bridge.open_in_ide,
+    "highlight_lines": ide_bridge.highlight_lines,
+    "show_callout": ide_bridge.show_callout,
+    "clear_overlay": ide_bridge.clear_overlay,
 }
 
 
@@ -186,5 +203,5 @@ def build_config() -> dict:
         "system_instruction": MENTOR_SYSTEM_INSTRUCTION,
         "output_audio_transcription": {},
         "input_audio_transcription": {},
-        "tools": [list_repo_files, read_repo_file],
+        "tools": list(TOOL_MAP.values()),
     }

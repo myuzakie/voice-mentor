@@ -8,6 +8,7 @@ from google.genai import types
 import pyaudio
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ide_bridge  # noqa: E402
 import tools  # noqa: E402
 
 # --- pyaudio config ---
@@ -57,6 +58,7 @@ def read_repo_file(relative_path: str, max_chars: int = 8000) -> dict:
 
 
 TOOL_MAP = {
+    **tools.TOOL_MAP,
     "list_repo_files": list_repo_files,
     "read_repo_file": read_repo_file,
 }
@@ -69,7 +71,7 @@ def build_config() -> dict:
         "system_instruction": MENTOR_SYSTEM_INSTRUCTION,
         "output_audio_transcription": {},
         "input_audio_transcription": {},
-        "tools": [list_repo_files, read_repo_file],
+        "tools": list(tools.TOOL_MAP.values()),
     }
 
 
@@ -78,28 +80,32 @@ async def handle_tool_calls(session, tool_call) -> None:
     if not tool_call or not getattr(tool_call, "function_calls", None):
         return
 
-    responses = []
-    for fc in tool_call.function_calls:
-        fn = TOOL_MAP.get(fc.name)
-        args = dict(fc.args or {})
-        print(f"\n[TOOL] {fc.name}({args})", flush=True)
-        if fn is None:
-            result = {"error": f"Tool '{fc.name}' tidak dikenal."}
-        else:
-            try:
-                result = await asyncio.to_thread(fn, **args)
-            except Exception as exc:
-                result = {"error": f"Gagal menjalankan {fc.name}: {exc}"}
+    ide_bridge.send_overlay({"type": "status", "state": "working"})
+    try:
+        responses = []
+        for fc in tool_call.function_calls:
+            fn = TOOL_MAP.get(fc.name)
+            args = dict(fc.args or {})
+            print(f"\n[TOOL] {fc.name}({args})", flush=True)
+            if fn is None:
+                result = {"error": f"Tool '{fc.name}' tidak dikenal."}
+            else:
+                try:
+                    result = await asyncio.to_thread(fn, **args)
+                except Exception as exc:
+                    result = {"error": f"Gagal menjalankan {fc.name}: {exc}"}
 
-        responses.append(
-            types.FunctionResponse(
-                id=fc.id,
-                name=fc.name,
-                response={"result": result},
+            responses.append(
+                types.FunctionResponse(
+                    id=fc.id,
+                    name=fc.name,
+                    response={"result": result},
+                )
             )
-        )
 
-    await session.send_tool_response(function_responses=responses)
+        await session.send_tool_response(function_responses=responses)
+    finally:
+        ide_bridge.send_overlay({"type": "status", "state": "listening"})
 
 
 def _open_audio_stream(**kwargs):
@@ -257,7 +263,10 @@ def parse_args():
 
 if __name__ == "__main__":
     args = parse_args()
+    overlay_proc = ide_bridge.ensure_overlay()
     try:
         asyncio.run(run(model=args.model, no_noise=args.no_noise, half_duplex=args.half_duplex))
     except KeyboardInterrupt:
         print("Interrupted by user.")
+    finally:
+        ide_bridge.stop_overlay(overlay_proc)
