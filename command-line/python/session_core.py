@@ -34,6 +34,8 @@ RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE = 1024
 
 HALF_DUPLEX_TAIL_MS = 600
+# Hard cap anti retry-storm: tool call yang dieksekusi per giliran (reset di turn_complete/interrupted).
+MAX_TOOL_CALLS_PER_TURN = 6
 BARGE_IN_GATE_ENABLED = True
 BARGE_IN_LEVEL_THRESHOLD = 0.08
 PLAYBACK_FRAMES_PER_BUFFER = 2048
@@ -145,6 +147,7 @@ class LiveSessionCore:
         self._session = None
         self._speaker_queue: queue.Queue[object] = queue.Queue()
         self._speaker_thread: threading.Thread | None = None
+        self._mic_stream_lock = threading.Lock()
         self._mic_wake_event: asyncio.Event | None = None
         self._reset_mentor_bubble = False
         self._pya: pyaudio.PyAudio | None = None
@@ -181,6 +184,9 @@ class LiveSessionCore:
         self._half_duplex_hold_until = 0.0
         _save_settings({"half_duplex": enabled})
 
+    def is_alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
     def start(self):
         if self._thread and self._thread.is_alive():
             return
@@ -209,7 +215,14 @@ class LiveSessionCore:
             if allow_force_exit:
                 os._exit(0)
 
+    def _locked_read(self, stream) -> bytes:
+        with self._mic_stream_lock:
+            return stream.read(CHUNK_SIZE, exception_on_overflow=False)
+
     def _terminate_pya(self):
+        # Terminate saat speaker masih menulis ke stream = segfault PortAudio; lebih baik bocor.
+        if self._speaker_thread is not None and self._speaker_thread.is_alive():
+            return
         if self._pya is not None:
             try:
                 with tools.suppress_audio_stderr(self.no_noise):
@@ -498,9 +511,7 @@ class LiveSessionCore:
                     and not self._stop_event.is_set()
                     and self._requested_device_index == dev_idx
                 ):
-                    data = await asyncio.to_thread(
-                        stream.read, CHUNK_SIZE, exception_on_overflow=False
-                    )
+                    data = await asyncio.to_thread(self._locked_read, stream)
                     if not self._mic_enabled:
                         break
 
@@ -529,17 +540,19 @@ class LiveSessionCore:
                         audio={"data": send_data, "mime_type": "audio/pcm"}
                     )
             finally:
-                try:
-                    stream.stop_stream()
-                    stream.close()
-                except Exception:
-                    pass
+                with self._mic_stream_lock:  # tunggu read yang sedang berjalan selesai
+                    try:
+                        stream.stop_stream()
+                        stream.close()
+                    except Exception:
+                        pass
                 self._mic_peak = 0.0
                 self._emit("on_mic_level", 0.0, 0.0)
 
     async def _receive_loop(self, session):
         started_mentor_bubble = False
         marked_interrupted = False
+        tool_calls_in_turn = 0
 
         while not self._stop_event.is_set():
             async for response in session.receive():
@@ -557,9 +570,16 @@ class LiveSessionCore:
                         args = dict(fc.args or {})
                         self._emit("on_bubble", "tool", f"{fc.name}({args})")
                         fn = tools.TOOL_MAP.get(fc.name)
-                        if fn is None:
+                        if tool_calls_in_turn >= MAX_TOOL_CALLS_PER_TURN:
+                            res = {
+                                "error": f"Batas {MAX_TOOL_CALLS_PER_TURN} tool call per giliran tercapai. "
+                                "Jawab dengan informasi yang sudah ada."
+                            }
+                        elif fn is None:
+                            tool_calls_in_turn += 1
                             res = {"error": f"Tool '{fc.name}' tidak dikenal."}
                         else:
+                            tool_calls_in_turn += 1
                             try:
                                 res = await asyncio.to_thread(fn, **args)
                             except Exception as exc:
@@ -579,6 +599,7 @@ class LiveSessionCore:
                     continue
 
                 if getattr(sc, "interrupted", False):
+                    tool_calls_in_turn = 0
                     qsize = self._speaker_queue.qsize()
                     self._debug_log(f"event=interrupted output_queue_size={qsize}")
                     while not self._speaker_queue.empty():
@@ -610,6 +631,7 @@ class LiveSessionCore:
                     self._emit("on_mentor_delta", txt)
 
                 if sc.turn_complete:
+                    tool_calls_in_turn = 0
                     qsize = self._speaker_queue.qsize()
                     self._debug_log(f"event=turn_complete output_queue_size={qsize}")
                     self._speaker_queue.put_nowait(_SPEAKER_TURN_DONE)
@@ -755,16 +777,28 @@ class LiveSessionCore:
                 pass
 
 
-def main() -> None:
-    """Entrypoint mode headless tanpa PyQt6."""
-    parser = argparse.ArgumentParser(description="Headless Voice Mentor Backend")
+def shutdown(core: "LiveSessionCore", overlay_proc) -> None:
+    """Urutan teardown: abaikan sinyal -> stop core (stream ditutup lalu pa.terminate) -> overlay."""
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)  # Ctrl+C berulang tidak boleh memotong cleanup
+    try:
+        core.stop()
+    finally:
+        ide_bridge.stop_overlay(overlay_proc)
+
+
+def main(argv: list[str] | None = None, mic_on: bool = False) -> int:
+    """Entrypoint CLI tanpa PyQt6. mic_on=True membuat mikrofon aktif sejak awal."""
+    parser = argparse.ArgumentParser(description="Voice Mentor (CLI, tanpa PyQt6)")
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL)
     parser.add_argument("--input-device", type=str, default=None)
     parser.add_argument("--half-duplex", action="store_true")
     parser.add_argument("--no-noise", action="store_true")
     parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--mic-on", action="store_true", help="Aktifkan mikrofon sejak awal")
-    args = parser.parse_args()
+    parser.add_argument("--mic-on", action="store_true", default=mic_on, help="Aktifkan mikrofon sejak awal")
+    tools.add_repo_arg(parser)
+    args = parser.parse_args(argv)
+    tools.apply_repo_arg(parser, args.repo)
 
     stop_evt = threading.Event()
     signal.signal(signal.SIGINT, lambda *_a: stop_evt.set())
@@ -785,15 +819,19 @@ def main() -> None:
         no_noise=args.no_noise,
         debug=args.debug,
     )
+    overlay_proc = ide_bridge.ensure_overlay()
     core.start()
     if args.mic_on:
         core.set_mic_enabled(True)
     try:
-        while not stop_evt.is_set():
+        while not stop_evt.is_set() and core.is_alive():
             stop_evt.wait(0.5)
     finally:
-        core.stop()
+        shutdown(core, overlay_proc)
+    print("\nConnection closed.")
+    # Sesi mati sendiri (bukan Ctrl+C/SIGTERM) = kegagalan: exit 1 agar skrip/pengguna tahu.
+    return 0 if stop_evt.is_set() else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

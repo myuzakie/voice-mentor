@@ -645,7 +645,7 @@ class FloatingMentorWindow(QWidget):
         avatar = MascotAvatar(size=36)
         title_box = QVBoxLayout()
         title_box.setSpacing(1)
-        title = QLabel("Banking Repo Mentor")
+        title = QLabel("Repo Mentor")
         title.setStyleSheet(
             f"font-size: 15px; font-weight: 700; color: {THEME['text_primary']}; border: none; background: transparent;"
         )
@@ -805,7 +805,7 @@ class FloatingMentorWindow(QWidget):
         root_layout.addWidget(self.drawer)
         root_layout.addWidget(self.dock, alignment=Qt.AlignmentFlag.AlignVCenter)
 
-        self.add_bubble("mentor", "Siap membedah Banking-Microservices-Platform. Nyalakan mic atau ketik pertanyaan.")
+        self.add_bubble("mentor", f"Siap membedah {session_core.tools.REPO_ROOT.name}. Nyalakan mic atau ketik pertanyaan.")
 
     def _connect_signals(self):
         self.bridge.status_changed.connect(self._on_status_changed)
@@ -1073,7 +1073,9 @@ def main():
         action="store_true",
         help="Catat event interrupted, turn_complete, dan ukuran antrean output ke ~/.cache/voice-mentor.log",
     )
+    session_core.tools.add_repo_arg(parser)
     args = parser.parse_args()
+    session_core.tools.apply_repo_arg(parser, args.repo)
 
     if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" and "QT_QPA_PLATFORM" not in os.environ:
         os.environ["QT_QPA_PLATFORM"] = "xcb"
@@ -1124,7 +1126,7 @@ def main():
     tray_icon = None
     if QSystemTrayIcon.isSystemTrayAvailable():
         tray_icon = QSystemTrayIcon(mascot_icon, app)
-        tray_icon.setToolTip("Banking Repo Mentor")
+        tray_icon.setToolTip("Repo Mentor")
         tray_menu = QMenu()
         tray_menu.setStyleSheet(_dark_menu_style())
         tray_open = tray_menu.addAction("Buka")
@@ -1144,14 +1146,16 @@ def main():
     win.show()
 
     # Pastikan Ctrl+C (SIGINT) dan SIGTERM menghentikan aplikasi dengan bersih
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
-    signal.signal(signal.SIGTERM, lambda *_args: QTimer.singleShot(0, app.quit))
+    for _sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(_sig, lambda *_args: QTimer.singleShot(0, app.quit))
     sig_wakeup_timer = QTimer(app)
     sig_wakeup_timer.setInterval(1000)
     sig_wakeup_timer.timeout.connect(lambda: None)
     sig_wakeup_timer.start()
 
     def _cleanup():
+        for _sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(_sig, signal.SIG_IGN)  # Ctrl+C berulang tidak memotong cleanup
         if tray_icon is not None:
             tray_icon.hide()
         ipc_server.close()

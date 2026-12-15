@@ -1,4 +1,8 @@
-import asyncio
+import os
+import signal
+import subprocess
+import threading
+import time
 from pathlib import Path
 import sys
 import tempfile
@@ -26,6 +30,8 @@ def _ensure_optional_deps_stubbed() -> None:
 
 _ensure_optional_deps_stubbed()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import session_core  # noqa: E402
+import tools  # noqa: E402
 import voice_mentor  # noqa: E402
 
 
@@ -64,7 +70,7 @@ class RepoSecurityTests(unittest.TestCase):
         (self.repo / "link_outside_dir").symlink_to(self.outside, target_is_directory=True)
         (self.repo / "link_env.txt").symlink_to(self.repo / ".env.local")
 
-        self.repo_patch = patch.object(voice_mentor, "REPO_ROOT", self.repo)
+        self.repo_patch = patch.object(tools, "REPO_ROOT", self.repo)
         self.repo_patch.start()
 
     def tearDown(self) -> None:
@@ -72,47 +78,47 @@ class RepoSecurityTests(unittest.TestCase):
         self.tmpdir.cleanup()
 
     def test_valid_file_and_listing(self) -> None:
-        listed = voice_mentor.list_repo_files()
+        listed = tools.list_repo_files()
         self.assertEqual(listed["files"], ["src/Main.java"])
 
-        res = voice_mentor.read_repo_file("src/Main.java")
+        res = tools.read_repo_file("src/Main.java")
         self.assertEqual(res["path"], "src/Main.java")
         self.assertEqual(res["content"], "class Main {}")
 
     def test_blocks_path_traversal(self) -> None:
         with self.assertRaises(ValueError):
-            voice_mentor._resolve_repo_path("../outside/secret.txt")
+            tools._resolve_repo_path("../outside/secret.txt")
 
-        read_res = voice_mentor.read_repo_file("../outside/secret.txt")
+        read_res = tools.read_repo_file("../outside/secret.txt")
         self.assertIn("error", read_res)
 
-        list_res = voice_mentor.list_repo_files("../outside")
+        list_res = tools.list_repo_files("../outside")
         self.assertIn("error", list_res)
 
     def test_blocks_symlink_outside_repo(self) -> None:
         with self.assertRaises(ValueError):
-            voice_mentor._resolve_repo_path("link_outside.txt")
+            tools._resolve_repo_path("link_outside.txt")
 
-        read_res = voice_mentor.read_repo_file("link_outside.txt")
+        read_res = tools.read_repo_file("link_outside.txt")
         self.assertIn("error", read_res)
 
-        list_res = voice_mentor.list_repo_files("link_outside.txt")
+        list_res = tools.list_repo_files("link_outside.txt")
         self.assertIn("error", list_res)
 
     def test_blocks_symlink_directory_outside_repo(self) -> None:
         # Tidak diikuti saat listing root
-        listed = voice_mentor.list_repo_files()
+        listed = tools.list_repo_files()
         self.assertEqual(listed["files"], ["src/Main.java"])
 
         # Ditolak jika diakses langsung atau lewat subpath
         with self.assertRaises(ValueError):
-            voice_mentor._resolve_repo_path("link_outside_dir")
+            tools._resolve_repo_path("link_outside_dir")
         with self.assertRaises(ValueError):
-            voice_mentor._resolve_repo_path("link_outside_dir/secret.txt")
+            tools._resolve_repo_path("link_outside_dir/secret.txt")
 
-        self.assertIn("error", voice_mentor.list_repo_files("link_outside_dir"))
-        self.assertIn("error", voice_mentor.read_repo_file("link_outside_dir/secret.txt"))
-        self.assertIn("error", voice_mentor.read_repo_file("link_outside_dir/nested/leak.txt"))
+        self.assertIn("error", tools.list_repo_files("link_outside_dir"))
+        self.assertIn("error", tools.read_repo_file("link_outside_dir/secret.txt"))
+        self.assertIn("error", tools.read_repo_file("link_outside_dir/nested/leak.txt"))
 
     def test_prunes_large_excluded_dirs_and_respects_150_file_limit(self) -> None:
         (self.repo / ".git" / "objects").mkdir(parents=True)
@@ -122,7 +128,7 @@ class RepoSecurityTests(unittest.TestCase):
         for i in range(180):
             (self.repo / "src" / f"Service{i:03d}.java").write_text("class S {}", encoding="utf-8")
 
-        listed = voice_mentor.list_repo_files()
+        listed = tools.list_repo_files()
         self.assertEqual(listed["count"], 150)
         self.assertTrue(listed["truncated"])
         self.assertTrue(all(not f.startswith(("target/", ".git/")) for f in listed["files"]))
@@ -153,7 +159,7 @@ class RepoSecurityTests(unittest.TestCase):
             return _TrackingReader(orig_open(path_self, *args, **kwargs))
 
         with patch.object(Path, "open", _spy_open):
-            res = voice_mentor.read_repo_file("src/Huge.java", max_chars=1200)
+            res = tools.read_repo_file("src/Huge.java", max_chars=1200)
 
         self.assertTrue(res["truncated"])
         self.assertEqual(len(res["content"]), 1200)
@@ -173,93 +179,214 @@ class RepoSecurityTests(unittest.TestCase):
         ]
         for rel_path in blocked_paths:
             with self.subTest(rel_path=rel_path):
-                read_res = voice_mentor.read_repo_file(rel_path)
+                read_res = tools.read_repo_file(rel_path)
                 self.assertIn("error", read_res)
-                list_res = voice_mentor.list_repo_files(rel_path)
+                list_res = tools.list_repo_files(rel_path)
                 self.assertIn("error", list_res)
 
 
-class EchoGateTests(unittest.TestCase):
-    def test_half_duplex_skips_when_output_queued_or_playing(self) -> None:
-        sent = []
-
-        class FakeSession:
-            async def send_realtime_input(self, audio):
-                sent.append(audio)
-
-        async def scenario():
-            while not voice_mentor.audio_queue_mic.empty():
-                voice_mentor.audio_queue_mic.get_nowait()
-            while not voice_mentor.audio_queue_output.empty():
-                voice_mentor.audio_queue_output.get_nowait()
-
-            voice_mentor.is_playing_audio = False
-            await voice_mentor.audio_queue_output.put(b"speaker-audio")
-            await voice_mentor.audio_queue_mic.put({"data": b"mic-1", "mime_type": "audio/pcm"})
-
-            task = asyncio.create_task(voice_mentor.send_realtime(FakeSession(), half_duplex=True))
-            await asyncio.sleep(0.02)
-            self.assertEqual(sent, [])
-
-            # Drain output queue -> mic audio should now be sent
-            voice_mentor.audio_queue_output.get_nowait()
-            await voice_mentor.audio_queue_mic.put({"data": b"mic-2", "mime_type": "audio/pcm"})
-            await asyncio.sleep(0.02)
-            self.assertEqual(len(sent), 1)
-            self.assertEqual(sent[0]["data"], b"mic-2")
-
-            # Full-duplex (default) still sends while output is queued
-            await voice_mentor.audio_queue_output.put(b"speaker-audio")
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-
-            task_fd = asyncio.create_task(voice_mentor.send_realtime(FakeSession(), half_duplex=False))
-            await voice_mentor.audio_queue_mic.put({"data": b"mic-3", "mime_type": "audio/pcm"})
-            await asyncio.sleep(0.02)
-            self.assertEqual(len(sent), 2)
-            self.assertEqual(sent[1]["data"], b"mic-3")
-            task_fd.cancel()
-            try:
-                await task_fd
-            except asyncio.CancelledError:
-                pass
-
-        asyncio.run(scenario())
+    def test_excludes_build_venv_node_modules(self) -> None:
+        for d in ("build", ".venv", "node_modules"):
+            (self.repo / d).mkdir()
+            (self.repo / d / "x.java").write_text("class X {}", encoding="utf-8")
+        self.assertEqual(tools.list_repo_files()["files"], ["src/Main.java"])
+        self.assertIn("error", tools.list_repo_files("node_modules"))
+        self.assertEqual(tools.search_code("class X")["count"], 0)
 
 
-class ToolCallOverlayStatusTests(unittest.TestCase):
-    def test_handle_tool_calls_toggles_working_and_listening(self) -> None:
+class SearchCodeTests(RepoSecurityTests):
+    def test_finds_definitions_case_insensitive_with_line_numbers(self) -> None:
+        (self.repo / "src" / "OrderService.java").write_text(
+            "@Service\nclass OrderService {\n  @Transactional\n  void pay() {}\n}\n",
+            encoding="utf-8",
+        )
+        res = tools.search_code("@transactional")
+        self.assertEqual(res["matches"], ["src/OrderService.java:3: @Transactional"])
+        res = tools.search_code("class orderservice", subpath="src")
+        self.assertEqual(res["matches"], ["src/OrderService.java:2: class OrderService {"])
+
+    def test_never_reads_secrets_symlinks_or_outside_repo(self) -> None:
+        for needle in ("DB_PASS", "SUPABASE_KEY", "PROD_KEY", "TOP_SECRET", "LEAK", "PEM", "JAR"):
+            with self.subTest(needle=needle):
+                self.assertEqual(tools.search_code(needle)["count"], 0)
+        for sub in ("../outside", "link_outside_dir", ".env", "certs/server.pem", "target"):
+            with self.subTest(sub=sub):
+                res = tools.search_code("x", subpath=sub)
+                self.assertTrue("error" in res or res["count"] == 0)
+        self.assertIn("error", tools.search_code("TOP_SECRET", subpath="../outside"))
+
+    def test_output_is_capped_and_lines_truncated(self) -> None:
+        (self.repo / "src" / "Big.java").write_text(
+            "\n".join("hit " + "z" * 500 for _ in range(100)), encoding="utf-8"
+        )
+        res = tools.search_code("hit", max_results=9999)
+        self.assertEqual(res["count"], tools.SEARCH_MAX_RESULTS)
+        self.assertTrue(res["truncated"])
+        self.assertTrue(all(len(m.split(": ", 1)[1]) <= tools.SEARCH_LINE_CHARS for m in res["matches"]))
+
+    def test_skips_binary_and_oversized_files_and_empty_query(self) -> None:
+        (self.repo / "src" / "a.bin").write_bytes(b"needle\x00\x01")
+        (self.repo / "src" / "huge.txt").write_text(
+            "needle" + "A" * tools.SEARCH_MAX_FILE_BYTES, encoding="utf-8"
+        )
+        self.assertEqual(tools.search_code("needle")["count"], 0)  # biner (NUL) & >512KB dilewati
+        self.assertIn("error", tools.search_code("   "))
+
+    def test_registered_as_tool(self) -> None:
+        self.assertIn("search_code", tools.TOOL_MAP)
+        self.assertIn("search_code", tools.system_instruction())
+
+
+class RepoOptionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name).resolve()
+        p = patch.object(tools, "REPO_ROOT", tools.REPO_ROOT)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_set_repo_root_switches_projects(self) -> None:
+        a, b = self.dir / "carleasing", self.dir / "bank"
+        a.mkdir(); b.mkdir()
+        (a / "A.java").write_text("a"); (b / "B.java").write_text("b")
+        tools.set_repo_root(a)
+        self.assertEqual(tools.list_repo_files()["files"], ["A.java"])
+        self.assertIn("carleasing", tools.system_instruction())
+        tools.set_repo_root(b)
+        self.assertEqual(tools.list_repo_files()["files"], ["B.java"])
+        self.assertNotIn("carleasing", tools.system_instruction())
+        with self.assertRaises(ValueError):
+            tools.set_repo_root(self.dir / "missing")
+
+    def test_default_root_env_then_cwd_and_no_hardcoded_path(self) -> None:
+        code = f"import sys; sys.path.insert(0, {str(Path(__file__).parent)!r}); import tools; print(tools.REPO_ROOT)"
+        run = lambda env, cwd: subprocess.run(  # noqa: E731
+            [sys.executable, "-c", code], env=env, cwd=cwd, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        base = {k: v for k, v in os.environ.items() if k != "MENTOR_REPO_ROOT"}
+        self.assertEqual(run(base, self.dir), str(self.dir))
+        other = self.dir / "other"
+        other.mkdir()
+        self.assertEqual(run({**base, "MENTOR_REPO_ROOT": str(other)}, self.dir), str(other))
+        self.assertNotIn("Banking-Microservices", (Path(__file__).parent / "tools.py").read_text())
+
+    def test_cli_repo_arg_sets_root_and_rejects_missing_dir(self) -> None:
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        tools.add_repo_arg(parser)
+        tools.apply_repo_arg(parser, parser.parse_args(["--repo", str(self.dir)]).repo)
+        self.assertEqual(tools.REPO_ROOT, self.dir)
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            tools.apply_repo_arg(parser, str(self.dir / "nope"))
+
+
+class CliShutdownOrderTests(unittest.TestCase):
+    def _run_main(self, argv, mic_on=False, sigint=True, alive=True):
         events: list[str] = []
+        handlers: dict = {}
+        seen: dict = {}
 
-        class FakeSession:
-            async def send_tool_response(self, function_responses):
-                events.append(f"send:{len(function_responses)}")
+        class FakeCore:
+            def __init__(self, **kw):
+                self.kw = kw
 
-        fc = types.SimpleNamespace(id="call-1", name="dummy_tool", args={})
-        tool_call = types.SimpleNamespace(function_calls=[fc])
+            def start(self):
+                events.append("core.start")
+                seen["root"] = tools.REPO_ROOT
+                if sigint:
+                    handlers[signal.SIGINT](signal.SIGINT, None)  # simulasi Ctrl+C
 
-        def dummy_tool():
-            events.append("tool")
-            return {"ok": True}
+            def is_alive(self):
+                return alive
 
-        def fake_send_overlay(msg):
-            events.append(f"overlay:{msg.get('state')}")
-            return True
+            def set_mic_enabled(self, on):
+                events.append(f"mic:{on}")
 
-        with patch.dict(voice_mentor.TOOL_MAP, {"dummy_tool": dummy_tool}), patch.object(
-            voice_mentor.ide_bridge, "send_overlay", side_effect=fake_send_overlay
-        ), patch.object(
-            voice_mentor.types,
-            "FunctionResponse",
-            create=True,
-            side_effect=lambda **kw: kw,
-        ):
-            asyncio.run(voice_mentor.handle_tool_calls(FakeSession(), tool_call))
+            def stop(self):
+                events.append("core.stop")
 
-        self.assertEqual(events, ["overlay:working", "tool", "send:1", "overlay:listening"])
+        def fake_signal(sig, handler):
+            handlers[sig] = handler
+            if handler is signal.SIG_IGN:
+                events.append("ignore_signals")
+
+        with patch.object(session_core, "LiveSessionCore", FakeCore), patch.object(
+            session_core.signal, "signal", fake_signal
+        ), patch.object(session_core.ide_bridge, "ensure_overlay", lambda: events.append("overlay.up") or "proc"), patch.object(
+            session_core.ide_bridge, "stop_overlay", lambda p: events.append(f"overlay.down:{p}")
+        ), patch.object(tools, "REPO_ROOT", tools.REPO_ROOT), patch("builtins.print"):
+            rc = session_core.main(argv, mic_on=mic_on)
+        return rc, events, seen
+
+    def test_cleanup_order_exit_code_and_repo_arg(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            rc, events, seen = self._run_main(["--repo", d], mic_on=True)
+            self.assertEqual(seen["root"], Path(d).resolve())
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            events,
+            ["overlay.up", "core.start", "mic:True", "ignore_signals", "ignore_signals",
+             "core.stop", "overlay.down:proc"],
+        )
+
+    def test_main_exits_when_core_thread_dies_without_signal(self) -> None:
+        # Tanpa Ctrl+C: sesi mati sendiri (WebSocket putus/API key kosong/init audio gagal).
+        rc, events, _ = self._run_main([], sigint=False, alive=False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(events[-2:], ["core.stop", "overlay.down:proc"])  # tetap cleanup
+
+    def test_main_does_not_exit_while_core_alive_until_signal(self) -> None:
+        rc, _, _ = self._run_main([], sigint=True, alive=True)
+        self.assertEqual(rc, 0)
+
+    def test_voice_mentor_is_thin_wrapper_over_session_core(self) -> None:
+        src = (Path(__file__).parent / "voice_mentor.py").read_text()
+        self.assertIn("session_core.main(mic_on=True)", src)
+        self.assertFalse(hasattr(voice_mentor, "send_realtime"))
+
+    def test_terminate_pya_skipped_while_speaker_thread_alive(self) -> None:
+        core = session_core.LiveSessionCore(model="m")
+        terminated = []
+        core._pya = types.SimpleNamespace(terminate=lambda: terminated.append(1))
+        release = threading.Event()
+        core._speaker_thread = threading.Thread(target=release.wait, daemon=True)
+        core._speaker_thread.start()
+        core._terminate_pya()
+        self.assertEqual(terminated, [])  # speaker masih menulis: terminate = segfault
+        release.set()
+        core._speaker_thread.join()
+        core._terminate_pya()
+        self.assertEqual(terminated, [1])
+
+    def test_mic_stream_closed_only_after_in_flight_read(self) -> None:
+        core = session_core.LiveSessionCore(model="m")
+        order: list[str] = []
+        in_read, finish_read = threading.Event(), threading.Event()
+
+        class Stream:
+            def read(self, *_a, **_k):
+                in_read.set()
+                finish_read.wait()
+                order.append("read.done")
+                return b"\x00\x00"
+
+        t = threading.Thread(target=core._locked_read, args=(Stream(),))
+        t.start()
+        in_read.wait()
+
+        def closer():
+            with core._mic_stream_lock:
+                order.append("close")
+
+        c = threading.Thread(target=closer)
+        c.start()
+        time.sleep(0.05)
+        self.assertEqual(order, [])  # close menunggu read selesai
+        finish_read.set()
+        t.join(); c.join()
+        self.assertEqual(order, ["read.done", "close"])
 
 
 if __name__ == "__main__":

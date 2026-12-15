@@ -103,6 +103,60 @@ class PcmHelperTests(unittest.TestCase):
         self.assertTrue(all(a <= b for a, b in zip(up, up[1:])))
 
 
+class ToolCallCapTests(unittest.TestCase):
+    def _fc_response(self, n: int, start: int = 0):
+        return fake_live.FakeResponse(
+            tool_call=fake_live.FakeToolCall(
+                function_calls=[
+                    fake_live.FakeFunctionCall(id=f"tc-{start + i}", name="dummy", args={})
+                    for i in range(n)
+                ]
+            )
+        )
+
+    def _run(self, responses) -> tuple[list, list]:
+        executed: list[int] = []
+        scripted = _ScriptedLiveSession(responses)
+        core = session_core.LiveSessionCore(model="m", no_noise=True)
+
+        def dummy():
+            executed.append(1)
+            return {"ok": True}
+
+        async def run_recv():
+            with patch.dict(tools.TOOL_MAP, {"dummy": dummy}):
+                task = asyncio.create_task(core._receive_loop(scripted))
+                await asyncio.wait_for(scripted._done.wait(), timeout=2.0)
+                core._stop_event.set()
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        asyncio.run(run_recv())
+        return executed, scripted.tool_responses
+
+    def test_cap_per_turn_blocks_extra_calls_but_still_replies(self) -> None:
+        cap = session_core.MAX_TOOL_CALLS_PER_TURN
+        executed, replies = self._run([self._fc_response(cap + 4)])
+        self.assertEqual(len(executed), cap)  # sisanya tidak dieksekusi
+        flat = [fr for batch in replies for fr in batch]
+        self.assertEqual(len(flat), cap + 4)  # tiap call tetap dibalas agar model tidak menggantung
+        errors = [fr for fr in flat if "error" in fr.response["result"]]
+        self.assertEqual(len(errors), 4)
+
+    def test_cap_spans_multiple_tool_messages_and_resets_on_turn_complete(self) -> None:
+        cap = session_core.MAX_TOOL_CALLS_PER_TURN
+        turn_done = fake_live.FakeResponse(
+            server_content=fake_live.FakeServerContent(turn_complete=True)
+        )
+        executed, _ = self._run(
+            [self._fc_response(cap - 1), self._fc_response(3, 100), turn_done, self._fc_response(2, 200)]
+        )
+        self.assertEqual(len(executed), cap + 2)  # giliran 1 dibatasi, giliran 2 mulai dari nol
+
+
 class SessionCoreRegressionTests(unittest.TestCase):
     def test_no_pyqt6_imported_by_core(self) -> None:
         self.assertNotIn("PyQt6", sys.modules)

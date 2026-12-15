@@ -66,7 +66,7 @@ class IdeBridgeTests(unittest.TestCase):
     def test_tools_registered(self) -> None:
         for name in ("open_in_ide", "highlight_lines", "show_callout", "clear_overlay"):
             self.assertIn(name, tools.TOOL_MAP)
-        self.assertIn("ANTI-CODEGEN", tools.MENTOR_SYSTEM_INSTRUCTION)
+        self.assertIn("ANTI-CODEGEN", tools.system_instruction())
 
     def test_ensure_overlay_noop_when_running(self) -> None:
         with patch("ide_bridge.send_overlay", return_value=True), patch(

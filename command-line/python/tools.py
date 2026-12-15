@@ -1,5 +1,6 @@
 """Shared repository tools, security guards, and Live API config (no PyQt6)."""
 
+import argparse
 import contextlib
 import os
 from pathlib import Path
@@ -8,15 +9,22 @@ import sys
 import ide_bridge
 
 MODEL = "gemini-4-live"
-REPO_ROOT = Path("/home/muzakie/Workspace/learning/Banking-Microservices-Platform").resolve()
-EXCLUDED_PARTS = {".git", "target", "logs", "pids", ".idea", ".vscode"}
+# Prioritas root repo: --repo > env MENTOR_REPO_ROOT > direktori kerja aktif.
+REPO_ROOT = Path(os.environ.get("MENTOR_REPO_ROOT") or os.getcwd()).resolve()
+EXCLUDED_PARTS = {
+    ".git", "target", "build", "logs", "pids", ".idea", ".vscode", ".venv", "node_modules",
+}
+LIST_MAX_FILES = 150
+SEARCH_MAX_RESULTS = 50
+SEARCH_MAX_FILE_BYTES = 512_000
+SEARCH_LINE_CHARS = 160
 BLOCKED_NAMES = {".env"}
 BLOCKED_NAME_PREFIXES = (".env.",)
 BLOCKED_SUFFIXES = {".pem", ".key", ".jks", ".p12"}
 
-MENTOR_SYSTEM_INSTRUCTION = """
+_INSTRUCTION_TEMPLATE = """
 Kamu adalah Senior Java & Microservices Architect Mentor yang membimbing intern (muzakie)
-dalam membedah dan meningkatkan repository Banking-Microservices-Platform (Spring Boot, Java,
+dalam membedah dan meningkatkan repository {repo} (Spring Boot, Java,
 Spring Cloud Eureka/Gateway/Feign, PostgreSQL/Supabase, dan pola fintech).
 
 Prinsip mentoring:
@@ -25,7 +33,8 @@ Prinsip mentoring:
 2. Jangan membacakan potongan kode atau path file panjang secara lisan; cukup sebut nama class,
    method, atau service terkait.
 3. Baca file spesifik dulu dengan `read_repo_file` jika sudah tahu targetnya; jangan memanggil
-   `list_repo_files` di root berulang kali.
+   `list_repo_files` di root berulang kali. Untuk menemukan class/method/anotasi/query, pakai
+   `search_code` (mis. `class OrderService`, `@Transactional`) lalu `open_in_ide` ke barisnya.
 4. Akui terus terang jika belum membaca file yang relevan—jangan menebak isi implementasi.
 5. Tekankan standar produksi fintech: idempotency, konsistensi saldo/transaksi, concurrency/locking,
    resiliensi antar-service, dan batas koneksi DB/Supabase.
@@ -42,6 +51,37 @@ Prinsip mentoring:
 10. Mode IDE coach: tiap membuka file atau melacak interface, sebut fitur/shortcut OpenIDE/IntelliJ
    yang setara (Go to Implementation, Call Hierarchy, Extract Method, Database Console).
 """.strip()
+
+
+def system_instruction() -> str:
+    return _INSTRUCTION_TEMPLATE.replace("{repo}", REPO_ROOT.name)
+
+
+def set_repo_root(path: str | os.PathLike) -> Path:
+    """Ganti root repo aktif (dipanggil sekali saat startup dari --repo)."""
+    global REPO_ROOT
+    root = Path(path).expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Direktori repo tidak ditemukan: {root}")
+    REPO_ROOT = root
+    return root
+
+
+def add_repo_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--repo",
+        type=str,
+        default=None,
+        help="Root repo yang dibedah (default: env MENTOR_REPO_ROOT atau direktori kerja)",
+    )
+
+
+def apply_repo_arg(parser: argparse.ArgumentParser, repo: str | None) -> None:
+    if repo:
+        try:
+            set_repo_root(repo)
+        except ValueError as exc:
+            parser.error(str(exc))
 
 
 @contextlib.contextmanager
@@ -89,6 +129,23 @@ def _resolve_repo_path(relative_path: str, repo_root: Path | None = None) -> Pat
     return target
 
 
+def _iter_repo_files(target: Path, root: Path):
+    """Iterasi file yang boleh dibaca di bawah target: prune dir terlarang/symlink, cek guard."""
+    for current_root, dirs, filenames in os.walk(target, topdown=True, followlinks=False):
+        cur_path = Path(current_root)
+        dirs[:] = [
+            d for d in sorted(dirs)
+            if d not in EXCLUDED_PARTS and not (cur_path / d).is_symlink()
+        ]
+        for fname in sorted(filenames):
+            try:
+                resolved = (cur_path / fname).resolve()
+            except OSError:
+                continue
+            if resolved.is_file() and not _is_blocked_path(resolved, repo_root=root):
+                yield resolved
+
+
 def _list_repo_files_impl(subpath: str = "", repo_root: Path | None = None) -> dict:
     root = (repo_root or REPO_ROOT).resolve()
     if not root.exists():
@@ -109,33 +166,10 @@ def _list_repo_files_impl(subpath: str = "", repo_root: Path | None = None) -> d
 
     files = []
     truncated = False
-    for current_root, dirs, filenames in os.walk(target, topdown=True, followlinks=False):
-        cur_path = Path(current_root)
-        kept_dirs = []
-        for d in sorted(dirs):
-            if d in EXCLUDED_PARTS:
-                continue
-            d_path = cur_path / d
-            if d_path.is_symlink():
-                continue
-            kept_dirs.append(d)
-        dirs[:] = kept_dirs
-
-        for fname in sorted(filenames):
-            p = cur_path / fname
-            try:
-                resolved = p.resolve()
-            except OSError:
-                continue
-            if not resolved.is_file():
-                continue
-            if _is_blocked_path(resolved, repo_root=root):
-                continue
-            files.append(str(resolved.relative_to(root)))
-            if len(files) >= 150:
-                truncated = True
-                break
-        if truncated:
+    for resolved in _iter_repo_files(target, root):
+        files.append(str(resolved.relative_to(root)))
+        if len(files) >= LIST_MAX_FILES:
+            truncated = True
             break
 
     return {
@@ -174,21 +208,74 @@ def _read_repo_file_impl(
     }
 
 
+def _search_code_impl(
+    query: str, subpath: str = "", max_results: int = 20, repo_root: Path | None = None
+) -> dict:
+    root = (repo_root or REPO_ROOT).resolve()
+    needle = str(query).strip().lower()[:200]
+    if not needle:
+        return {"error": "Query kosong."}
+    if not root.exists():
+        return {"error": f"Repository tidak ditemukan di {root}"}
+    try:
+        target = _resolve_repo_path(subpath, repo_root=root)
+    except ValueError as exc:
+        return {"error": f"Akses ditolak: {exc}"}
+    if not target.exists():
+        return {"error": f"Path tidak ada: {subpath}"}
+
+    if target.is_file():
+        files = [] if _is_blocked_path(target, repo_root=root) else [target]
+    else:
+        files = _iter_repo_files(target, root)
+
+    limit = max(1, min(int(max_results), SEARCH_MAX_RESULTS))
+    matches: list[str] = []
+    truncated = False
+    for path in files:
+        try:
+            if path.stat().st_size > SEARCH_MAX_FILE_BYTES:
+                continue
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for lineno, line in enumerate(fh, 1):
+                    if "\0" in line:  # biner: lewati sisa file
+                        break
+                    if needle in line.lower():
+                        text = line.strip()[:SEARCH_LINE_CHARS]
+                        matches.append(f"{path.relative_to(root)}:{lineno}: {text}")
+                        if len(matches) >= limit:
+                            truncated = True
+                            break
+        except OSError:
+            continue
+        if truncated:
+            break
+    return {"query": query, "count": len(matches), "truncated": truncated, "matches": matches}
+
+
 def list_repo_files(subpath: str = "") -> dict:
-    """Daftar file di dalam repository Banking-Microservices-Platform."""
+    """Daftar file sumber di repository aktif (maks 150; .git/target/build/.venv/node_modules diabaikan)."""
     return _list_repo_files_impl(subpath=subpath, repo_root=REPO_ROOT)
 
 
 def read_repo_file(relative_path: str, max_chars: int = 8000) -> dict:
-    """Baca isi file teks/kode di dalam repository Banking-Microservices-Platform."""
+    """Baca isi file teks/kode di repository aktif."""
     return _read_repo_file_impl(
         relative_path=relative_path, max_chars=max_chars, repo_root=REPO_ROOT
+    )
+
+
+def search_code(query: str, subpath: str = "", max_results: int = 20) -> dict:
+    """Cari teks (class/method/anotasi/query) tanpa beda huruf; hasil `path:baris: potongan`, maks 50."""
+    return _search_code_impl(
+        query=query, subpath=subpath, max_results=max_results, repo_root=REPO_ROOT
     )
 
 
 TOOL_MAP = {
     "list_repo_files": list_repo_files,
     "read_repo_file": read_repo_file,
+    "search_code": search_code,
     "open_in_ide": ide_bridge.open_in_ide,
     "highlight_lines": ide_bridge.highlight_lines,
     "show_callout": ide_bridge.show_callout,
@@ -200,7 +287,7 @@ def build_config() -> dict:
     """Bangun konfigurasi Live API dengan tools mentor."""
     return {
         "response_modalities": ["AUDIO"],
-        "system_instruction": MENTOR_SYSTEM_INSTRUCTION,
+        "system_instruction": system_instruction(),
         "output_audio_transcription": {},
         "input_audio_transcription": {},
         "tools": list(TOOL_MAP.values()),

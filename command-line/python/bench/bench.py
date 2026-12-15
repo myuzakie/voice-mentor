@@ -1,4 +1,4 @@
-"""Offline benchmark runner untuk voice_mentor.py dan floating_voice_mentor.py."""
+"""Offline benchmark runner untuk session_core.py (headless/CLI) dan floating_voice_mentor.py."""
 
 import argparse
 import asyncio
@@ -92,14 +92,11 @@ def _child_runner(
     ready_evt_async: asyncio.Event | None = None
     ready_thread_evt = __import__("threading").Event()
 
-    reply_every = 12 if (target == "cli" and scenario == "S4_conversation") else 0
-
     def session_factory():
         nonlocal ready_evt_async
         ready_evt_async = asyncio.Event()
         return fake_live.FakeLiveSession(
             tracker=tracker,
-            reply_every_n_audio_chunks=reply_every,
             chunks_per_turn=10,
             chunk_interval_s=0.035,
             ready_event=ready_evt_async,
@@ -204,44 +201,6 @@ def _child_runner(
                         time.sleep(0.02)
         finally:
             core.stop(allow_force_exit=False)
-    else:
-        import voice_mentor  # noqa: E402
-
-        async def run_cli():
-            nonlocal startup_ms
-            client = genai.Client(http_options={"api_version": "v1beta"})
-            config = voice_mentor.build_config()
-            voice_mentor.pya = pyaudio.PyAudio()
-            voice_mentor.suppress_audio_noise = True
-
-            async with client.aio.live.connect(model=voice_mentor.MODEL, config=config) as session:
-                startup_ms = (time.monotonic_ns() - t_start_ns) / 1_000_000.0
-                if scenario == "S1_startup":
-                    return
-
-                tasks = [
-                    asyncio.create_task(voice_mentor.receive_audio(session)),
-                    asyncio.create_task(voice_mentor.play_audio()),
-                ]
-                if scenario in ("S3_mic_active", "S4_conversation"):
-                    tasks.append(asyncio.create_task(voice_mentor.send_realtime(session, half_duplex=False)))
-                    tasks.append(asyncio.create_task(voice_mentor.listen_audio()))
-
-                try:
-                    if scenario == "S2_idle":
-                        await asyncio.sleep(idle_seconds)
-                    elif scenario == "S3_mic_active":
-                        await asyncio.sleep(mic_seconds)
-                    elif scenario == "S4_conversation":
-                        deadline = time.perf_counter() + 45.0
-                        while tracker.turns_completed < 5 and time.perf_counter() < deadline:
-                            await asyncio.sleep(0.05)
-                finally:
-                    for t in tasks:
-                        t.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-
-        asyncio.run(run_cli())
 
     payload = {
         "startup_ms": startup_ms,
@@ -434,7 +393,7 @@ def summarize_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark offline voice-mentor")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--target", choices=["gui", "cli", "headless", "both"], default="both")
+    parser.add_argument("--target", choices=["gui", "headless", "both"], default="both")
     parser.add_argument("--scenario", default="all")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--idle-seconds", type=float, default=60.0)
@@ -460,7 +419,7 @@ def main() -> None:
         args.idle_seconds = 12.0
         args.mic_seconds = 5.0
 
-    targets = ["gui", "cli"] if args.target == "both" else [args.target]
+    targets = ["gui", "headless"] if args.target == "both" else [args.target]
     scenarios = (
         ["S1_startup", "S2_idle", "S3_mic_active", "S4_conversation"]
         if args.scenario == "all"
@@ -484,7 +443,6 @@ def main() -> None:
     for tgt in targets:
         mod = {
             "gui": "floating_voice_mentor",
-            "cli": "voice_mentor",
             "headless": "session_core",
         }[tgt]
         report["importtime"][tgt] = measure_importtime(mod, top_n=15)
