@@ -1,5 +1,6 @@
 """Test regresi perilaku untuk session_core.py dan tools.py (tanpa PyQt6)."""
 
+import array
 import asyncio
 import json
 import os
@@ -79,6 +80,27 @@ class _ScriptedLiveSession:
         self._done.set()
         while True:
             await asyncio.sleep(1.0)
+
+
+class PcmHelperTests(unittest.TestCase):
+    def test_level_silence_full_scale_and_odd_length(self) -> None:
+        self.assertEqual(session_core._compute_pcm16_level(b""), 0.0)
+        self.assertEqual(session_core._compute_pcm16_level(b"\x00\x00" * 64), 0.0)
+        loud = array.array("h", [32767, -32768] * 32).tobytes()
+        self.assertEqual(session_core._compute_pcm16_level(loud), 1.0)
+        self.assertEqual(session_core._compute_pcm16_level(loud + b"\x01"), 1.0)
+
+    def test_resample_length_range_and_identity(self) -> None:
+        src = array.array("h", [-32768, 32767] * 300).tobytes()
+        self.assertEqual(session_core._resample_pcm16(src, 16000, 16000), src)
+        out = array.array("h")
+        out.frombytes(session_core._resample_pcm16(src, 48000, 16000))
+        self.assertEqual(len(out), 200)
+        ramp = array.array("h", range(0, 3000, 3)).tobytes()  # 1000 sampel naik linear
+        up = array.array("h")
+        up.frombytes(session_core._resample_pcm16(ramp, 8000, 16000))
+        self.assertEqual((up[0], up[-1]), (0, 2997))
+        self.assertTrue(all(a <= b for a, b in zip(up, up[1:])))
 
 
 class SessionCoreRegressionTests(unittest.TestCase):
@@ -331,6 +353,189 @@ class SessionCoreRegressionTests(unittest.TestCase):
                 self.assertIsNone(core3._resolve_input_device())
                 self.assertTrue(errs_missing)
                 self.assertIn("USB Headset Mic1", errs_missing[-1])
+
+    def test_mic_toggle_50x_no_thread_or_stream_leak(self) -> None:
+        tracker = fake_live.BenchMetricsTracker()
+        opened_streams = {"n": 0}
+        closed_streams = {"n": 0}
+
+        class _FastStream:
+            def __init__(self):
+                self._closed = False
+
+            def read(self, num_frames: int, exception_on_overflow: bool = False) -> bytes:
+                time.sleep(0.002)
+                return b"\x01\x00" * num_frames
+
+            def stop_stream(self) -> None:
+                pass
+
+            def close(self) -> None:
+                if not self._closed:
+                    self._closed = True
+                    closed_streams["n"] += 1
+
+        class _CountingPyAudio(fake_live.FakePyAudio):
+            def open(self, *, input: bool = False, **kwargs):
+                if input:
+                    opened_streams["n"] += 1
+                    return _FastStream()
+                return super().open(input=False, **kwargs)
+
+        fake_pya = _CountingPyAudio(tracker)
+        ready = threading.Event()
+        base_threads = threading.active_count()
+
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-fake"}),
+            patch.object(
+                session_core.genai,
+                "Client",
+                lambda **_kw: fake_live.FakeGenAIClient(
+                    lambda: fake_live.FakeLiveSession(tracker=tracker)
+                ),
+            ),
+            patch.object(session_core.pyaudio, "PyAudio", lambda: fake_pya),
+        ):
+            core = session_core.LiveSessionCore(
+                model=session_core.DEFAULT_MODEL,
+                callbacks=session_core.SessionCallbacks(
+                    on_status=lambda s: ready.set() if s == "Connected" else None
+                ),
+                no_noise=True,
+            )
+            core.start()
+            self.assertTrue(ready.wait(5.0))
+            for _ in range(50):
+                core.set_mic_enabled(True)
+                time.sleep(0.006)
+                core.set_mic_enabled(False)
+                time.sleep(0.006)
+            core.stop(allow_force_exit=False)
+
+        self.assertFalse(core.used_force_exit)
+        self.assertGreater(opened_streams["n"], 0)
+        self.assertEqual(opened_streams["n"], closed_streams["n"])
+        self.assertLessEqual(threading.active_count(), base_threads + 1)
+
+    def test_interrupted_while_speaker_writing_flushes_queue_and_stream(self) -> None:
+        in_write = threading.Event()
+        release_write = threading.Event()
+        stream_flushed = threading.Event()
+        writes = []
+
+        class _BlockingOutStream:
+            def write(self, data: bytes) -> None:
+                writes.append(len(data))
+                if len(writes) == 1:
+                    in_write.set()
+                    release_write.wait(timeout=2.0)
+
+            def stop_stream(self) -> None:
+                pass
+
+            def start_stream(self) -> None:
+                stream_flushed.set()
+
+            def close(self) -> None:
+                pass
+
+        class _OutPyAudio(fake_live.FakePyAudio):
+            def open(self, *, output: bool = False, **kwargs):
+                if output:
+                    return _BlockingOutStream()
+                return super().open(output=False, **kwargs)
+
+        tracker = fake_live.BenchMetricsTracker()
+        core = session_core.LiveSessionCore(model=session_core.DEFAULT_MODEL, no_noise=True)
+        core._pya = _OutPyAudio(tracker)
+        core._speaker_thread = threading.Thread(target=core._speaker_thread_fn, daemon=True)
+        core._speaker_thread.start()
+
+        try:
+            # Kirim cukup bytes (>= JITTER_BUFFER_BYTES) agar langsung masuk stream.write
+            core._speaker_queue.put_nowait(b"\x10\x00" * (session_core.JITTER_BUFFER_BYTES // 2 + 100))
+            self.assertTrue(in_write.wait(2.0), "Speaker tidak masuk stream.write")
+
+            # Tambah chunk antrean ekstra saat sedang write, lalu interupsi (drain + _SPEAKER_FLUSH)
+            core._speaker_queue.put_nowait(b"\x20\x00" * 500)
+            core._speaker_queue.put_nowait(b"\x30\x00" * 500)
+            while not core._speaker_queue.empty():
+                try:
+                    core._speaker_queue.get_nowait()
+                except queue.Empty:
+                    break
+            core._speaker_queue.put_nowait(session_core._SPEAKER_FLUSH)
+            release_write.set()
+
+            self.assertTrue(stream_flushed.wait(2.0), "Stream speaker tidak di-flush saat interupsi")
+            # Chunk kedua & ketiga yang di-drain tidak boleh ikut ditulis
+            self.assertEqual(len(writes), 1)
+        finally:
+            core._stop_event.set()
+            core._speaker_queue.put_nowait(session_core._SPEAKER_STOP)
+            core._speaker_thread.join(timeout=2.0)
+            self.assertFalse(core._speaker_thread.is_alive())
+
+    def test_shutdown_while_mic_stream_opening(self) -> None:
+        tracker = fake_live.BenchMetricsTracker()
+        opening_entered = threading.Event()
+        opened_closed = {"opened": 0, "closed": 0}
+
+        class _SlowOpenStream:
+            def __init__(self):
+                self._closed = False
+
+            def read(self, num_frames: int, exception_on_overflow: bool = False) -> bytes:
+                return b"\x00\x00" * num_frames
+
+            def stop_stream(self) -> None:
+                pass
+
+            def close(self) -> None:
+                if not self._closed:
+                    self._closed = True
+                    opened_closed["closed"] += 1
+
+        class _SlowOpenPyAudio(fake_live.FakePyAudio):
+            def open(self, *, input: bool = False, **kwargs):
+                if input:
+                    opening_entered.set()
+                    time.sleep(0.25)
+                    opened_closed["opened"] += 1
+                    return _SlowOpenStream()
+                return super().open(input=False, **kwargs)
+
+        fake_pya = _SlowOpenPyAudio(tracker)
+        ready = threading.Event()
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-fake"}),
+            patch.object(
+                session_core.genai,
+                "Client",
+                lambda **_kw: fake_live.FakeGenAIClient(
+                    lambda: fake_live.FakeLiveSession(tracker=tracker)
+                ),
+            ),
+            patch.object(session_core.pyaudio, "PyAudio", lambda: fake_pya),
+        ):
+            core = session_core.LiveSessionCore(
+                model=session_core.DEFAULT_MODEL,
+                callbacks=session_core.SessionCallbacks(
+                    on_status=lambda s: ready.set() if s == "Connected" else None
+                ),
+                no_noise=True,
+            )
+            core.start()
+            self.assertTrue(ready.wait(5.0))
+            core.set_mic_enabled(True)
+            self.assertTrue(opening_entered.wait(2.0), "open() belum dipanggil")
+            # Panggil stop() tepat saat open() sedang berlangsung
+            core.stop(allow_force_exit=False)
+            time.sleep(0.30)  # tunggu worker thread _open_input_checked selesai menutup stream
+
+        self.assertFalse(core.used_force_exit)
+        self.assertEqual(opened_closed["opened"], opened_closed["closed"])
 
 
 if __name__ == "__main__":
