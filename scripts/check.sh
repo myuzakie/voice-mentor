@@ -14,7 +14,7 @@ fi
 
 echo "[1/4] Lint (jika tersedia) & py_compile..."
 if command -v ruff >/dev/null 2>&1; then
-  ruff check command-line/python/tools.py command-line/python/ide_bridge.py command-line/python/overlay.py command-line/python/session_core.py command-line/python/voice_mentor.py command-line/python/floating_voice_mentor.py command-line/python/bench/
+  ruff check command-line/python/tools.py command-line/python/ide_bridge.py command-line/python/overlay.py command-line/python/session_core.py command-line/python/voice_mentor.py command-line/python/floating_voice_mentor.py command-line/python/gui_theme.py command-line/python/gui_strings.py command-line/python/gui_context.py command-line/python/gui_icons.py command-line/python/gui_widgets.py command-line/python/bench/
 fi
 "$PYTHON" -m py_compile \
   command-line/python/tools.py \
@@ -24,6 +24,10 @@ fi
   command-line/python/session_core.py \
   command-line/python/voice_mentor.py \
   command-line/python/floating_voice_mentor.py \
+  command-line/python/gui_theme.py command-line/python/gui_strings.py command-line/python/gui_context.py \
+  command-line/python/gui_icons.py \
+  command-line/python/gui_widgets.py \
+  command-line/python/test_gui_smoke.py \
   command-line/python/test_voice_mentor.py \
   command-line/python/test_session_core.py \
   command-line/python/bench/fake_live.py \

@@ -5,6 +5,7 @@ import contextlib
 import os
 from pathlib import Path
 import sys
+import time
 
 import ide_bridge
 
@@ -18,6 +19,8 @@ LIST_MAX_FILES = 150
 SEARCH_MAX_RESULTS = 50
 SEARCH_MAX_FILE_BYTES = 512_000
 SEARCH_LINE_CHARS = 160
+SEARCH_MAX_FILES = 5000
+SEARCH_DEADLINE_S = 2.0
 BLOCKED_NAMES = {".env"}
 BLOCKED_NAME_PREFIXES = (".env.",)
 BLOCKED_SUFFIXES = {".pem", ".key", ".jks", ".p12"}
@@ -232,7 +235,11 @@ def _search_code_impl(
     limit = max(1, min(int(max_results), SEARCH_MAX_RESULTS))
     matches: list[str] = []
     truncated = False
-    for path in files:
+    deadline = time.monotonic() + SEARCH_DEADLINE_S
+    for scanned, path in enumerate(files):
+        if scanned >= SEARCH_MAX_FILES or time.monotonic() > deadline:
+            truncated = True  # hasil parsial: persempit dengan subpath
+            break
         try:
             if path.stat().st_size > SEARCH_MAX_FILE_BYTES:
                 continue
@@ -290,5 +297,7 @@ def build_config() -> dict:
         "system_instruction": system_instruction(),
         "output_audio_transcription": {},
         "input_audio_transcription": {},
+        # Tanpa ini konteks sesi audio tumbuh tanpa batas sampai server memutus sesi.
+        "context_window_compression": {"sliding_window": {}},
         "tools": list(TOOL_MAP.values()),
     }

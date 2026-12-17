@@ -13,6 +13,11 @@ Direktori lain (`gemini-live-*`) adalah contoh upstream; jangan diubah oleh peke
 | `ide_bridge.py` | Tool navigasi IDE + klien socket overlay (read/navigate only) | Tidak |
 | `overlay.py` | Proses overlay terpisah (PyQt6), menerima JSON-lines lewat Unix socket | Ya (proses sendiri) |
 | `floating_voice_mentor.py` | GUI. Hanya adapter: `LiveSessionWorker` membungkus core, callback -> sinyal Qt (`MentorBridge`) | Ya |
+| `gui_theme.py` | Design tokens (warna/metrik), string UI Indonesia (`STR`), font, cache bayangan, QSS. Tidak ada hex di luar sini | Ya |
+| `gui_icons.py` | Ikon garis SVG inline (gaya Lucide, di-cache per nama/ukuran/warna/dpr) + mascot vektor bergaya state | Ya |
+| `gui_widgets.py` | Widget presentasi: `IconButton`, `ChatView`/`ChatBubble`, `InputPill`, `PopoverMenu`, `DockWidget`, `MorphOverlay` | Ya |
+| `gui_strings.py` | `STR`, `STATUS_LABEL`, `TOOL_ACTIVITY(_FULL)`: semua teks UI Indonesia, tanpa Qt (di-re-export `gui_theme`) | Tidak |
+| `gui_context.py` | Logika GUI murni: `suggest_chips`, `tool_activity`, `curate_inputs` (kurasi mikrofon); diuji di `test_gui_context.py` | Tidak |
 | `voice_mentor.py` | Pembungkus tipis: `session_core.main(mic_on=True)`. Tidak boleh punya loop audio sendiri | Tidak |
 | `main.py`, `translate.py` | Contoh upstream, tidak disentuh | Tidak |
 | `bench/` | Benchmark offline deterministik (`fake_live.py` = Live & PyAudio palsu), `budget.json`, `BASELINE.md` | Tidak |
@@ -43,7 +48,7 @@ mengimpor GUI.
    `math.sumprod`, `struct`; tanpa `numpy`/`audioop` (tidak ada dependensi baru, `audioop` sudah
    dihapus di Python 3.13+). Jangan membuat list per sample.
 7. **UI di-throttle di sisi penerima.** Widget hanya menggambar ulang & mengubah tooltip bila nilai
-   yang terlihat (persen bulat) berubah (`MicLevelBar.set_levels`).
+   yang terlihat (persen bulat) berubah (`IconButton.set_level`: ring mic ~30 fps, tanpa timer).
 8. **I/O tool dipangkas sedini mungkin.** Telusur direktori pakai `os.walk(topdown=True)` dengan
    `dirs[:]` memangkas `EXCLUDED_PARTS` dan symlink; baca file dengan batas karakter
    (`fh.read(limit+1)`), jangan `read_text()` penuh. Batas: 150 file, 500–20000 karakter.
@@ -142,8 +147,6 @@ dengan hasil bench yang bisa direproduksi.
 
 - **Bench `--quick` berisik.** Window pendek memuat ekor startup; jangan menyimpulkan regresi
   dari satu run. Ulangi 3x atau jalankan bench penuh.
-- **CLI tidak lagi mencetak transkripsi suara pengguna** (versi lama mencetak italic); core belum
-  punya callback `on_input_transcript`. Tambahkan di `SessionCallbacks` bila dibutuhkan.
 - **Tes yang mengubah root** harus memakai `patch.object(tools, "REPO_ROOT", ...)`; `set_repo_root` mengubah global.
 - **Hindari `git stash`/`git clean` di sandbox**: ada placeholder file (`.bashrc`, `.idea`, dst.)
   yang bukan milik proyek. Stage file dengan nama eksplisit.
@@ -158,24 +161,86 @@ Selesai setelah audit:
   dieksekusi tetapi tetap dibalas error agar model tidak menggantung. Counter reset di
   `turn_complete` dan `interrupted`.
 
-Prioritas tinggi (belum diperbaiki):
-- **`context_window_compression` belum diset** di `tools.build_config()`; sesi audio panjang
-  tumbuh tanpa batas. Verifikasi nama field di dokumentasi Live API sebelum menambah.
-- Tidak ada auto-reconnect: sesi putus = proses berakhir (GUI: klik Reconnect).
+Selesai setelah audit (GUI): `on_input_transcript`/`on_speaking` di `SessionCallbacks`, `stop_speaking()`
+(membuang sisa audio giliran terbuka; server tetap menyelesaikan giliran).
 
-Prioritas sedang:
-- `ide_bridge.send_overlay` (sync socket, timeout 0.3 dtk) dipanggil langsung di event loop pada
-  tiap tool call; bungkus `asyncio.to_thread`.
-- `open_in_ide` memakai `capture_output=True`: bila `openidea --cli` mem-fork IDE yang mewarisi
-  pipe, `run()` menunggu sampai timeout 10 dtk. Pakai `stdout/stderr=DEVNULL` setelah diverifikasi.
-- `search_code` tak punya batas waktu/jumlah file (72 MB tanpa hasil = ~250 ms; repo jauh lebih
-  besar bisa jauh lebih lama). Tambah `SEARCH_MAX_FILES`/deadline.
-- `stop_overlay` tidak `wait()` setelah `kill()`.
-- Callback transkripsi input pengguna di `SessionCallbacks` (fitur CLI lama yang hilang).
+Selesai 2026-12-17 (seluruh backlog):
+- `context_window_compression` (sliding window) di `tools.build_config()`.
+- Auto-reconnect di `_main_async`: hanya setelah pernah tersambung, jeda `RECONNECT_DELAYS`
+  (1-16 dtk), memakai handle session resumption; handle yang ditolak diganti sesi baru.
+- `send_overlay` lewat `asyncio.to_thread`; `open_in_ide` memakai `DEVNULL`; `stop_overlay`
+  `wait()` setelah `kill()`; `search_code` dibatasi 5000 file / 2 dtk (`truncated`).
+- CLI mencetak transkripsi pengguna; `google.genai` di-import lazy; resample rasio bulat tanpa loop.
 
-Prioritas rendah:
-- Lazy import `google.genai` (~270 ms).
-- `_resample_pcm16` masih loop Python (hanya untuk device non-16 kHz).
+Terverifikasi di mesin dev (2026-12-17):
+- Gemini asli (input dari audio sintetis, tanpa mic): config diterima, transkripsi input/output,
+  `stop_speaking`, sambung ulang dengan konteks bertahan, shutdown bersih.
+- Ctrl+C dengan mic & speaker asli: 10/10 exit 0, tanpa segfault/force exit.
+- xcb (XWayland): bentuk jendela (mask) dan snap tepi; kurasi nama mikrofon; 5x siklus overlay;
+  `openidea --cli` saat IDE sudah berjalan (0,06 dtk).
 
-Belum terverifikasi (butuh hardware/display nyata): segfault Ctrl+C dengan mic sungguhan,
-siklus hidup `overlay.py` berulang (sandbox menolak `listen` Unix socket), `openidea --cli` asli.
+Masih terbuka:
+- Perilaku server: setelah `stop_speaking`, teks mentor tetap mengalir sampai giliran selesai
+  (~40 dtk untuk jawaban panjang); hanya audio yang dibuang.
+- Belum diuji: klik mouse sungguhan menembus jendela, fokus WM, `openidea --cli` saat IDE tertutup
+  (bila launcher tetap di foreground, timeout 10 dtk akan mematikannya), echo lewat speaker.
+
+## 8. Konteks GUI (hasil sesi redesign UI, branch `perf/lean-backend`)
+
+Bacalah sebelum mengubah UI. Sesi ini mengganti GUI lama (segitiga merah, ikon gambar tangan, chat
+polos) dengan dock bergaya "OpenBot": mascot gumdrop + panel gelap `#0D0D0D`.
+
+### 8.1 Arsitektur jendela
+- `FloatingMentorWindow` = jendela `Tool` frameless-translusen dengan geometri anak manual:
+  `PanelFrame` (bayangan ter-cache, margin = `METRICS["shadow"]`), `DockWidget`, `MorphOverlay`.
+- Ukuran jendela hanya berubah di ujung animasi (`_apply_mode`), selalu menjaga tepi kanan + titik
+  tengah vertikal agar dock tidak melompat. Drag hanya dari `HeaderBar`/dock (`startSystemMove`).
+  Wayland dipaksa ke xcb di `main()`.
+- Morph dock<->panel: snapshot panel (`snapshot()` = `render(..., DrawChildren)` agar alpha utuh),
+  skala 0.35->1 dari pusat mascot, 280 ms OutCubic, dijalankan `QParallelAnimationGroup` bersama
+  `DockWidget.transition()` (dock menyusut jadi handle ~6 px saat panel terbuka). Saat panel terbuka
+  `setMask` membuat area dock lain tembus klik.
+- Dock: menempel tepi = sudut siku di kanan; tidak menempel = membulat penuh (`dock_path(rect, r, attached)`).
+  Snap magnetik (<=32 px, `_snap_to_edge`) memakai single-shot 160 ms yang dimulai ulang di `moveEvent`
+  dan menunggu mouse dilepas. Bukan timer periodik.
+- Chat: `ChatView` melayout manual `ChatBubble`/`ToolChip`/`TypingDots`/`ChipRow`. Bubble mentor =
+  markdown (`QTextDocument`), user = teks polos; tombol salin per code block (`ChatBubble._copy_hit`).
+  Flush streaming di-throttle 50 ms; auto-scroll hanya bila dalam 48 px dari bawah.
+- Status: satu sumber (`_conv_state`/`_refresh_state`) -> header `StatusIndicator` (label pendek + tooltip),
+  mascot, mic. Status core berbahasa Inggris dan menjadi kontrak bench/tes; GUI memetakan lewat `STATUS_LABEL`.
+- Fitur konteks: chip aksi cepat dibangun dari berkas yang ADA di repo aktif (bukan hardcode),
+  badge repo (`RepoBadge`), chip aktivitas tool (`ActivityChip`, muncul saat tool jalan),
+  transkripsi suara pengguna langsung (bubble user di-commit saat giliran mentor mulai), tombol mic
+  menjadi "Berhenti" saat mentor bicara (`stop_speaking`), kurasi mikrofon via `QMediaDevices`
+  (hanya output/monitor yang terbukti disembunyikan; sisanya tampil, label netral "Perangkat N").
+
+### 8.2 Perubahan di `session_core.py` (satu-satunya di luar GUI)
+`SessionCallbacks.on_input_transcript(text, interim)` dan `on_speaking(bool)`; `_is_playing_audio`
+jadi property yang memancarkan `on_speaking` hanya saat berubah; `stop_speaking()` membuang sisa audio
+giliran TERBUKA saja (`_turn_open`/`_drop_turn_audio`; tidak membisukan giliran berikutnya). Ditutup
+oleh `SpeakingAndTranscriptTests` dan `StopSpeakingThenMicTests` (mic kembali aktif di kedua mode duplex).
+
+### 8.3 Aturan UI (tambahan)
+- Tanpa hex di luar `gui_theme.TOKENS`; tanpa `QGraphicsDropShadowEffect` pada subtree yang sering digambar
+  (satu-satunya efek opasitas: sementara selama animasi dock, dilepas di `_finish`).
+- Idle = 0 timer/animasi aktif (dijaga `test_gui_smoke.py`). Animasi `DeleteWhenStopped`; timer hanya single-shot.
+- Cincin fokus hanya untuk Tab/Backtab, bukan klik mouse. Popover mengembalikan fokus ke jendela.
+- Item chat yang dibuang harus `hide()` sebelum `deleteLater()` (sisa gambar bila tidak).
+- String baru masuk `gui_strings.py`; logika tanpa Qt masuk `gui_context.py` agar bisa diuji murni.
+- `gui_theme` tidak boleh mengimpor `gui_widgets` (arah dependensi: strings -> theme -> icons -> widgets -> window).
+- Nama yang dipakai bench GUI dan harus dipertahankan: `FloatingMentorWindow(worker, bridge)`, `MentorBridge`,
+  `LiveSessionWorker`, `DEFAULT_MODEL`.
+
+### 8.4 Verifikasi & jebakan sesi ini
+- `bash scripts/check.sh`: 63 tes OK, `[BUDGET OK]` (ruff tidak terpasang -> hanya `py_compile`).
+- `test_gui_smoke.py` menjalankan skrip di subprocess (`QT_QPA_PLATFORM=offscreen`, `GEMINI_API_KEY` palsu);
+  skip PyQt6 lewat `importlib.util.find_spec`, JANGAN `import PyQt6` di proses tes (merusak `test_no_pyqt6_imported_by_core`).
+- `QScrollArea.setWidget` menyalakan autofill: matikan + QSS `#qt_scrollarea_viewport` transparan.
+- `QWidget.grab()` mengisi latar palet (merusak morph translusen): pakai `snapshot()`.
+- Bench GUI quick berisik (idle 0,3%-2,4% antar run tanpa perubahan kode); jangan simpulkan regresi dari satu run.
+  Jalankan bench dengan keluaran ke `$TMPDIR` (menulis ke `/tmp/claude-1000/` langsung gagal diam-diam di sandbox).
+- Bench penuh (60 dtk x 5) untuk GUI baru belum dijalankan (ditunda selama fase development).
+
+### 8.5 Ide lanjutan
+`interim_input_transcription` (server saat ini tidak mengirimnya); QML/gooey bila morph perlu efek
+lebih lanjut (saat ini QPainter).

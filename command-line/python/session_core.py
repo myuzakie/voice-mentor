@@ -17,8 +17,6 @@ import time
 import traceback
 from typing import Callable
 
-from google import genai
-from google.genai import types
 import pyaudio
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -34,6 +32,9 @@ RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE = 1024
 
 HALF_DUPLEX_TAIL_MS = 600
+# Jeda antar percobaan sambung ulang; habis = menyerah. Sesi yang bertahan RECONNECT_STABLE_S mereset hitungan.
+RECONNECT_DELAYS = (1, 2, 4, 8, 16)
+RECONNECT_STABLE_S = 30.0
 # Hard cap anti retry-storm: tool call yang dieksekusi per giliran (reset di turn_complete/interrupted).
 MAX_TOOL_CALLS_PER_TURN = 6
 BARGE_IN_GATE_ENABLED = True
@@ -80,6 +81,9 @@ def _resample_pcm16(data: bytes, src_rate: int, dst_rate: int) -> bytes:
     if n_in < 2:
         return data
     n_out = max(1, int(round(n_in * dst_rate / src_rate)))
+    if src_rate % dst_rate == 0:  # 48k/32k -> 16k: ambil tiap sampel ke-k, tanpa loop Python
+        return samples[:: src_rate // dst_rate][:n_out].tobytes()
+    # shortcut: loop per sampel untuk rasio pecahan (44.1k); vektorkan bila terlihat di bench.
     ratio = (n_in - 1) / max(1, n_out - 1)
     last = n_in - 1
     out = array.array("h")
@@ -113,6 +117,8 @@ class SessionCallbacks:
     on_mic_state: Callable[[bool], None] | None = None
     on_mic_level: Callable[[float, float], None] | None = None
     on_typing: Callable[[bool], None] | None = None
+    on_input_transcript: Callable[[str, bool], None] | None = None  # (teks, interim)
+    on_speaking: Callable[[bool], None] | None = None
 
 
 class LiveSessionCore:
@@ -138,13 +144,17 @@ class LiveSessionCore:
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._mic_enabled = False
-        self._is_playing_audio = False
+        self._playing = False
+        self._drop_turn_audio = False  # stop_speaking(): buang sisa audio giliran ini
+        self._turn_open = False  # ada giliran model yang belum turn_complete
         self._half_duplex_hold_until = 0.0
         self._mic_peak = 0.0
         self._requested_device_index: int | None = None
         self.active_device_index: int | None = None
         self.active_device_name: str | None = None
         self._session = None
+        self._connected_at: float | None = None
+        self._resume_handle: str | None = None
         self._speaker_queue: queue.Queue[object] = queue.Queue()
         self._speaker_thread: threading.Thread | None = None
         self._mic_stream_lock = threading.Lock()
@@ -163,6 +173,16 @@ class LiveSessionCore:
             except RuntimeError:
                 pass
 
+    @property
+    def _is_playing_audio(self) -> bool:
+        return self._playing
+
+    @_is_playing_audio.setter
+    def _is_playing_audio(self, value: bool) -> None:
+        if value != self._playing:  # emit hanya saat berubah; setter dipanggil per chunk di thread speaker
+            self._playing = value
+            self._emit("on_speaking", value)
+
     def _emit(self, name: str, *args) -> None:
         cb = getattr(self.callbacks, name, None)
         if cb is not None:
@@ -178,6 +198,24 @@ class LiveSessionCore:
                 fh.write(f"[{ts}] {message}\n")
         except Exception:
             pass
+
+    def _flush_speaker_queue(self) -> None:
+        """Buang audio antre lalu minta thread speaker mengosongkan stream (STOP tetap dipertahankan)."""
+        while not self._speaker_queue.empty():
+            try:
+                item = self._speaker_queue.get_nowait()
+                if item is _SPEAKER_STOP:
+                    self._speaker_queue.put_nowait(_SPEAKER_STOP)
+                    break
+            except queue.Empty:
+                break
+        self._speaker_queue.put_nowait(_SPEAKER_FLUSH)
+
+    def stop_speaking(self) -> None:
+        """Potong suara tutor sekarang. shortcut: server tetap menyelesaikan giliran; sisa audio dibuang
+        sampai turn_complete/interrupted. Upgrade bila Live API menyediakan pembatalan generasi dari klien."""
+        self._drop_turn_audio = self._turn_open  # giliran sudah selesai -> jangan bisukan giliran berikutnya
+        self._flush_speaker_queue()
 
     def set_half_duplex(self, enabled: bool) -> None:
         self.half_duplex = enabled
@@ -396,19 +434,56 @@ class LiveSessionCore:
             )
             return
 
+        from google import genai  # lazy: ~270 ms, tidak dibutuhkan untuk menampilkan GUI
+
         client = genai.Client(http_options={"api_version": "v1beta"})
         config = tools.build_config()
+        self._mic_wake_event = asyncio.Event()
+        self._resume_handle = None
+        attempt = 0
+        ever_connected = False
+
+        self._emit("on_error", "")
+        while not self._stop_event.is_set():
+            self._emit("on_status", "Reconnecting..." if ever_connected else "Connecting...")
+            config["session_resumption"] = {"handle": self._resume_handle}
+            self._connected_at = None
+            try:
+                await self._run_session(client, config)
+                return
+            except Exception as exc:
+                connected_at = self._connected_at
+                ever_connected = ever_connected or connected_at is not None
+                # Gagal sejak awal (key/model salah) tidak diulang.
+                if not ever_connected or self._stop_event.is_set():
+                    raise
+                if connected_at is None:
+                    self._resume_handle = None  # handle ditolak server -> sesi baru
+                elif time.monotonic() - connected_at >= RECONNECT_STABLE_S:
+                    attempt = 0
+                if attempt >= len(RECONNECT_DELAYS):
+                    raise
+                delay = RECONNECT_DELAYS[attempt]
+                attempt += 1
+                self._debug_log(f"event=reconnect attempt={attempt} error={type(exc).__name__}: {exc}")
+                self._turn_open = self._drop_turn_audio = False
+                self._emit("on_typing", False)
+                self._emit(
+                    "on_error",
+                    f"Koneksi terputus ({type(exc).__name__}). Menyambung ulang dalam {delay} dtk...",
+                )
+                await asyncio.sleep(delay)
+
+    async def _run_session(self, client, config: dict) -> None:
         while not self._speaker_queue.empty():
             try:
                 self._speaker_queue.get_nowait()
             except queue.Empty:
                 break
-        self._mic_wake_event = asyncio.Event()
-
-        self._emit("on_error", "")
-        self._emit("on_status", "Connecting...")
         async with client.aio.live.connect(model=self.model, config=config) as session:
             self._session = session
+            self._connected_at = time.monotonic()
+            self._emit("on_error", "")
             self._emit("on_status", "Connected")
 
             self._speaker_thread = threading.Thread(
@@ -425,6 +500,8 @@ class LiveSessionCore:
             finally:
                 for t in tasks:
                     t.cancel()
+                # Tunggu loop lama benar-benar selesai sebelum sesi berikutnya dibuka.
+                await asyncio.gather(*tasks, return_exceptions=True)
                 self._session = None
                 self._speaker_queue.put_nowait(_SPEAKER_STOP)
                 if self._speaker_thread and self._speaker_thread.is_alive():
@@ -550,6 +627,8 @@ class LiveSessionCore:
                 self._emit("on_mic_level", 0.0, 0.0)
 
     async def _receive_loop(self, session):
+        from google.genai import types
+
         started_mentor_bubble = False
         marked_interrupted = False
         tool_calls_in_turn = 0
@@ -561,10 +640,16 @@ class LiveSessionCore:
                     marked_interrupted = False
                     self._reset_mentor_bubble = False
 
+                update = getattr(response, "session_resumption_update", None)
+                if update and update.resumable and update.new_handle:
+                    self._resume_handle = update.new_handle
+
                 tool_call = getattr(response, "tool_call", None)
                 if tool_call and getattr(tool_call, "function_calls", None):
                     self._emit("on_typing", True)
-                    ide_bridge.send_overlay({"type": "status", "state": "working"})
+                    await asyncio.to_thread(
+                        ide_bridge.send_overlay, {"type": "status", "state": "working"}
+                    )
                     fn_responses = []
                     for fc in tool_call.function_calls:
                         args = dict(fc.args or {})
@@ -592,7 +677,9 @@ class LiveSessionCore:
                             )
                         )
                     await session.send_tool_response(function_responses=fn_responses)
-                    ide_bridge.send_overlay({"type": "status", "state": "listening"})
+                    await asyncio.to_thread(
+                        ide_bridge.send_overlay, {"type": "status", "state": "listening"}
+                    )
 
                 sc = getattr(response, "server_content", None)
                 if not sc:
@@ -602,24 +689,28 @@ class LiveSessionCore:
                     tool_calls_in_turn = 0
                     qsize = self._speaker_queue.qsize()
                     self._debug_log(f"event=interrupted output_queue_size={qsize}")
-                    while not self._speaker_queue.empty():
-                        try:
-                            item = self._speaker_queue.get_nowait()
-                            if item is _SPEAKER_STOP:
-                                self._speaker_queue.put_nowait(_SPEAKER_STOP)
-                                break
-                        except queue.Empty:
-                            break
-                    self._speaker_queue.put_nowait(_SPEAKER_FLUSH)
+                    self._drop_turn_audio = False
+                    self._turn_open = False
+                    self._flush_speaker_queue()
                     if started_mentor_bubble and not marked_interrupted:
                         self._emit("on_mentor_delta", " …")
                         marked_interrupted = True
                     self._emit("on_typing", False)
 
                 if sc.model_turn:
+                    self._turn_open = True
                     for part in sc.model_turn.parts:
-                        if part.inline_data and isinstance(part.inline_data.data, bytes):
+                        if (
+                            part.inline_data
+                            and isinstance(part.inline_data.data, bytes)
+                            and not self._drop_turn_audio
+                        ):
                             self._speaker_queue.put_nowait(part.inline_data.data)
+
+                for attr, interim in (("input_transcription", False), ("interim_input_transcription", True)):
+                    tr = getattr(sc, attr, None)
+                    if tr and getattr(tr, "text", None):
+                        self._emit("on_input_transcript", tr.text, interim)
 
                 if sc.output_transcription and sc.output_transcription.text:
                     txt = sc.output_transcription.text
@@ -632,6 +723,8 @@ class LiveSessionCore:
 
                 if sc.turn_complete:
                     tool_calls_in_turn = 0
+                    self._drop_turn_audio = False
+                    self._turn_open = False
                     qsize = self._speaker_queue.qsize()
                     self._debug_log(f"event=turn_complete output_queue_size={qsize}")
                     self._speaker_queue.put_nowait(_SPEAKER_TURN_DONE)
@@ -805,10 +898,30 @@ def main(argv: list[str] | None = None, mic_on: bool = False) -> int:
     signal.signal(signal.SIGTERM, lambda *_a: stop_evt.set())
 
     saved_hd = bool(_load_settings().get("half_duplex", False))
+    hearing = False  # baris [USER] sedang ditulis
+
+    def on_input_transcript(text: str, interim: bool) -> None:
+        nonlocal hearing
+        if interim:
+            return
+        if not hearing:
+            print("\n[USER] ", end="")
+            hearing = True
+        print(text, end="", flush=True)
+
+    def on_bubble(role: str, text: str) -> None:
+        nonlocal hearing
+        hearing = False
+        if text:
+            print(f"\n[{role.upper()}] {text}", flush=True)
+        elif role == "mentor":
+            print("\n[MENTOR] ", end="", flush=True)
+
     callbacks = SessionCallbacks(
         on_status=lambda s: print(f"[STATUS] {s}", flush=True),
         on_error=lambda e: print(f"[ERROR] {e}", file=sys.stderr, flush=True) if e else None,
-        on_bubble=lambda r, t: print(f"\n[{r.upper()}] {t}", flush=True) if t else None,
+        on_bubble=on_bubble,
+        on_input_transcript=on_input_transcript,
         on_mentor_delta=lambda d: print(d, end="", flush=True),
     )
     core = LiveSessionCore(

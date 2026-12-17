@@ -63,7 +63,10 @@ def open_in_ide(file_path: str, line: int = 1) -> dict:
     line = max(1, int(line))
     cmd = [*_ide_command(), "--line", str(line), str(target)]
     try:
-        subprocess.run(cmd, check=True, timeout=10, capture_output=True)
+        # DEVNULL, bukan pipe: IDE yang di-fork akan mewarisi pipe dan menahan run() sampai timeout.
+        subprocess.run(
+            cmd, check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
     except FileNotFoundError:
         return {"error": f"Perintah IDE tidak ditemukan: {cmd[0]} (set OPENIDE_CMD)."}
     except (subprocess.SubprocessError, OSError) as exc:
@@ -128,3 +131,4 @@ def stop_overlay(proc: subprocess.Popen | None) -> None:
         proc.wait(timeout=3)
     except subprocess.TimeoutExpired:
         proc.kill()
+        proc.wait()

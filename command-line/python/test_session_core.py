@@ -10,8 +10,11 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest.mock import patch
+
+from google import genai
 
 PYTHON_DIR = Path(__file__).resolve().parent
 BENCH_DIR = PYTHON_DIR / "bench"
@@ -157,6 +160,101 @@ class ToolCallCapTests(unittest.TestCase):
         self.assertEqual(len(executed), cap + 2)  # giliran 1 dibatasi, giliran 2 mulai dari nol
 
 
+class ReconnectTests(unittest.TestCase):
+    """Sesi putus -> sambung ulang dengan handle resume; gagal sejak awal tidak diulang."""
+
+    def _run(self, plans: list[str]):
+        """plans[i]: 'drop' (putus setelah dapat handle), 'fail' (connect gagal), 'stay'."""
+        tracker = fake_live.BenchMetricsTracker()
+        handles: list = []
+        statuses: list[str] = []
+        stayed = threading.Event()
+
+        class Session(fake_live.FakeLiveSession):
+            def __init__(self, plan: str) -> None:
+                super().__init__(tracker=tracker)
+                self.plan = plan
+
+            async def receive(self):
+                if self.plan == "drop":
+                    resp = fake_live.FakeResponse()
+                    resp.session_resumption_update = types.SimpleNamespace(
+                        resumable=True, new_handle="h1"
+                    )
+                    yield resp
+                    raise ConnectionError("drop")
+                stayed.set()
+                await asyncio.Event().wait()
+
+        class Client(fake_live.FakeGenAIClient):
+            def __init__(self, **_kw) -> None:
+                super().__init__(lambda: None)
+                self.aio.live.connect = self._connect
+
+            def _connect(self, *, config, **_kw):
+                handles.append(config["session_resumption"]["handle"])
+                plan = plans[min(len(handles), len(plans)) - 1]
+                if plan == "fail":
+                    raise ConnectionError("refused")
+                return fake_live._FakeConnectCM(Session(plan))
+
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test-fake"}),
+            patch.object(genai, "Client", Client),
+            patch.object(session_core.pyaudio, "PyAudio", lambda: fake_live.FakePyAudio(tracker)),
+            patch.object(session_core, "RECONNECT_DELAYS", (0.01, 0.01)),
+            patch.object(session_core.traceback, "print_exc", lambda: None),
+        ):
+            core = session_core.LiveSessionCore(
+                model="m",
+                callbacks=session_core.SessionCallbacks(on_status=statuses.append),
+                no_noise=True,
+            )
+            core.start()
+            deadline = time.monotonic() + 5
+            while core.is_alive() and not stayed.is_set() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            alive = core.is_alive()
+            core.stop(allow_force_exit=False)
+        self.assertFalse(core.used_force_exit)
+        return handles, statuses, alive
+
+    def test_drop_reconnects_with_resume_handle(self) -> None:
+        handles, statuses, alive = self._run(["drop", "stay"])
+        self.assertTrue(alive)
+        self.assertEqual(handles, [None, "h1"])
+        self.assertIn("Reconnecting...", statuses)
+
+    def test_rejected_handle_falls_back_to_new_session(self) -> None:
+        handles, _, alive = self._run(["drop", "fail", "stay"])
+        self.assertTrue(alive)
+        self.assertEqual(handles, [None, "h1", None])
+
+    def test_gives_up_after_all_delays(self) -> None:
+        handles, statuses, alive = self._run(["drop", "fail"])
+        self.assertFalse(alive)
+        self.assertEqual(len(handles), 3)  # awal + 2 jeda
+        self.assertEqual(statuses[-1], "Disconnected")
+
+    def test_initial_failure_is_not_retried(self) -> None:
+        handles, _, alive = self._run(["fail"])
+        self.assertFalse(alive)
+        self.assertEqual(len(handles), 1)
+
+
+class BacklogLimitTests(unittest.TestCase):
+    def test_config_enables_context_compression(self) -> None:
+        self.assertEqual(tools.build_config()["context_window_compression"], {"sliding_window": {}})
+
+    def test_search_stops_at_file_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(3):
+                Path(tmp, f"f{i}.txt").write_text("nothing\n")
+            with patch.object(tools, "SEARCH_MAX_FILES", 2):
+                res = tools._search_code_impl("zzz", repo_root=Path(tmp))
+        self.assertTrue(res["truncated"])
+
+
 class SessionCoreRegressionTests(unittest.TestCase):
     def test_no_pyqt6_imported_by_core(self) -> None:
         self.assertNotIn("PyQt6", sys.modules)
@@ -169,7 +267,7 @@ class SessionCoreRegressionTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"GEMINI_API_KEY": "test-fake"}),
             patch.object(
-                session_core.genai,
+                genai,
                 "Client",
                 lambda **_kw: fake_live.FakeGenAIClient(
                     lambda: fake_live.FakeLiveSession(tracker=tracker)
@@ -443,7 +541,7 @@ class SessionCoreRegressionTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"GEMINI_API_KEY": "test-fake"}),
             patch.object(
-                session_core.genai,
+                genai,
                 "Client",
                 lambda **_kw: fake_live.FakeGenAIClient(
                     lambda: fake_live.FakeLiveSession(tracker=tracker)
@@ -565,7 +663,7 @@ class SessionCoreRegressionTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"GEMINI_API_KEY": "test-fake"}),
             patch.object(
-                session_core.genai,
+                genai,
                 "Client",
                 lambda **_kw: fake_live.FakeGenAIClient(
                     lambda: fake_live.FakeLiveSession(tracker=tracker)
@@ -594,3 +692,118 @@ class SessionCoreRegressionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SpeakingAndTranscriptTests(unittest.TestCase):
+    def _run(self, core, responses, between=None) -> None:
+        scripted = _ScriptedLiveSession(responses)
+
+        async def go():
+            task = asyncio.create_task(core._receive_loop(scripted))
+            await asyncio.wait_for(scripted._done.wait(), timeout=2.0)
+            core._stop_event.set()
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        asyncio.run(go())
+
+    def test_input_transcript_final_and_interim_are_forwarded(self) -> None:
+        got: list[tuple[str, bool]] = []
+        core = session_core.LiveSessionCore(
+            model=session_core.DEFAULT_MODEL,
+            callbacks=session_core.SessionCallbacks(on_input_transcript=lambda t, i: got.append((t, i))),
+            no_noise=True,
+        )
+        sc = fake_live.FakeServerContent
+        self._run(core, [
+            fake_live.FakeResponse(server_content=sc(input_transcription=fake_live.FakeTranscription(text="halo "))),
+            fake_live.FakeResponse(server_content=sc(turn_complete=True)),
+        ])
+        self.assertEqual(got, [("halo ", False)])
+
+    def test_speaking_callback_emits_only_on_change(self) -> None:
+        events: list[bool] = []
+        core = session_core.LiveSessionCore(
+            model=session_core.DEFAULT_MODEL,
+            callbacks=session_core.SessionCallbacks(on_speaking=events.append),
+            no_noise=True,
+        )
+        core._is_playing_audio = True
+        core._is_playing_audio = True
+        core._is_playing_audio = False
+        self.assertEqual(events, [True, False])
+
+    def test_stop_speaking_drops_rest_of_open_turn_only(self) -> None:
+        core = session_core.LiveSessionCore(model=session_core.DEFAULT_MODEL, no_noise=True)
+        chunk = lambda: fake_live.FakeResponse(server_content=fake_live.FakeServerContent(
+            model_turn=fake_live.FakeModelTurn(parts=[fake_live.FakePart(inline_data=fake_live.FakeInlineData(data=b"\x01\x02" * 50))])))
+        core._turn_open = True
+        core._speaker_queue.put_nowait(b"\x00\x00")
+        core.stop_speaking()
+        self.assertTrue(core._drop_turn_audio)
+        queued = []
+        while not core._speaker_queue.empty():
+            queued.append(core._speaker_queue.get_nowait())
+        self.assertEqual(queued, [session_core._SPEAKER_FLUSH])  # audio antre dibuang
+        self._run(core, [chunk()])
+        self.assertTrue(core._speaker_queue.empty())  # audio baru giliran yang sama diabaikan
+        # giliran sudah selesai -> stop tidak membisukan giliran berikutnya
+        core2 = session_core.LiveSessionCore(model=session_core.DEFAULT_MODEL, no_noise=True)
+        core2.stop_speaking()
+        self.assertFalse(core2._drop_turn_audio)
+
+
+class StopSpeakingThenMicTests(unittest.TestCase):
+    def _wait(self, cond, timeout=3.0) -> bool:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if cond():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_mic_sends_again_right_after_stop_speaking_in_both_modes(self) -> None:
+        for half in (True, False):
+            with self.subTest(half_duplex=half), patch.object(
+                session_core, "HALF_DUPLEX_TAIL_MS", 40
+            ), patch.object(session_core, "JITTER_BUFFER_MS", 20):
+                tracker = fake_live.BenchMetricsTracker()
+                core = session_core.LiveSessionCore(
+                    model=session_core.DEFAULT_MODEL, half_duplex=half, no_noise=True
+                )
+                core._pya = fake_live.FakePyAudio(tracker)
+                core._mic_enabled = True
+                speaker = threading.Thread(target=core._speaker_thread_fn, daemon=True)
+                speaker.start()
+                core._turn_open = True
+                for _ in range(40):
+                    core._speaker_queue.put_nowait(b"\x01\x02" * 4800)
+                self.assertTrue(self._wait(lambda: core._is_playing_audio), "speaker tidak mulai")
+
+                core.stop_speaking()
+                self.assertTrue(
+                    self._wait(lambda: not core._is_playing_audio and core._speaker_queue.empty()),
+                    "speaker tidak berhenti setelah stop_speaking",
+                )
+
+                scripted = _ScriptedLiveSession([])
+
+                async def scenario():
+                    core._mic_wake_event = asyncio.Event()
+                    task = asyncio.create_task(core._mic_loop(scripted))
+                    await asyncio.sleep(0.5)
+                    core._stop_event.set()
+                    core._notify_mic_loop()
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+
+                asyncio.run(scenario())
+                self.assertGreater(len(scripted.audio_sent), 0, "mic tidak kembali aktif setelah Berhenti")
+                core._speaker_queue.put_nowait(session_core._SPEAKER_STOP)
+                speaker.join(timeout=3.0)

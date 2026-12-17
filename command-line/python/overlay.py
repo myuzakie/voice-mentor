@@ -12,16 +12,20 @@ import os
 import signal
 import sys
 
-from PyQt6.QtCore import QRectF, Qt, QTimer
-from PyQt6.QtGui import QColor, QFont, QPainter
+from PyQt6.QtCore import QRectF, Qt, QTimer, QVariantAnimation
+from PyQt6.QtGui import QCursor, QFontMetricsF, QGuiApplication, QPainter, QPen
 from PyQt6.QtNetwork import QLocalServer
 from PyQt6.QtWidgets import QApplication, QWidget
 
 import ide_bridge
+from gui_theme import color, ui_font
 
 CALLOUT_TTL_MS = 6000
-STATE_COLORS = {"listening": "#22c55e", "working": "#eab308", "idle": "#64748b"}
-STATE_LABELS = {"listening": "Listening", "working": "Working", "idle": "Idle"}
+FADE_MS = 200
+MAX_CALLOUTS = 3
+CARD_MAX_W = 420
+STATE_COLORS = {"listening": "ok", "working": "warn", "idle": "text_secondary"}  # nama token
+STATE_LABELS = {"listening": "Mendengarkan", "working": "Bekerja", "idle": "Siaga"}
 
 
 class Overlay(QWidget):
@@ -35,16 +39,41 @@ class Overlay(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        screen = QApplication.primaryScreen().geometry()
-        self.setGeometry(screen)
+        self._follow_screen()
         self.state = "idle"
-        self.callouts: list[str] = []
+        self.pill_visible = True
+        self.callouts: list[dict] = []  # {"text": str, "alpha": float}
         self._buffers: dict = {}
 
+    def _follow_screen(self) -> None:
+        """Ikuti monitor tempat kursor berada (multi-monitor); tanpa timer, hanya saat ada pesan."""
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        if self.geometry() != screen.geometry():
+            self.setGeometry(screen.geometry())
+
+    def _fade(self, item: dict, end: float, on_done=None) -> None:
+        anim = QVariantAnimation(self)
+        anim.setDuration(FADE_MS)
+        anim.setStartValue(item["alpha"])
+        anim.setEndValue(end)
+
+        def _on(v) -> None:
+            item["alpha"] = float(v)
+            self.update()
+
+        anim.valueChanged.connect(_on)
+        if on_done is not None:
+            anim.finished.connect(on_done)
+        anim.finished.connect(anim.deleteLater)
+        anim.start()
+
     def apply(self, msg: dict) -> None:
+        self._follow_screen()
         kind = msg.get("type")
         if kind == "status":
             self.state = msg.get("state") if msg.get("state") in STATE_COLORS else "idle"
+        elif kind == "pill":
+            self.pill_visible = bool(msg.get("visible", True))
         elif kind == "callout":
             text = ide_bridge.clamp_label(msg.get("text", ""))
             line = msg.get("line")
@@ -52,47 +81,55 @@ class Overlay(QWidget):
                 end = msg.get("end_line")
                 text += f"  (L{line}-{end})" if end and end != line else f"  (L{line})"
             if text:
-                self.callouts = (self.callouts + [text])[-3:]
-                QTimer.singleShot(CALLOUT_TTL_MS, lambda t=text: self._expire(t))
+                item = {"text": text, "alpha": 0.0}
+                self.callouts = (self.callouts + [item])[-MAX_CALLOUTS:]
+                self._fade(item, 1.0)
+                QTimer.singleShot(CALLOUT_TTL_MS, lambda it=item: self._expire(it))
         elif kind == "clear":
             self.callouts = []
         self.update()
 
-    def _expire(self, text: str) -> None:
-        if text in self.callouts:
-            self.callouts.remove(text)
+    def _expire(self, item: dict) -> None:
+        if item in self.callouts:
+            self._fade(item, 0.0, lambda: self._remove(item))
+
+    def _remove(self, item: dict) -> None:
+        if item in self.callouts:
+            self.callouts.remove(item)
             self.update()
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        font = QFont("Sans", 11)
-        p.setFont(font)
-        # Orb/pill status di tengah atas layar
+        p.setFont(ui_font(13))
+        fm = QFontMetricsF(p.font())
+        # Pill status di tengah atas (disembunyikan saat panel terbuka); lebar mengikuti teks
         label = STATE_LABELS[self.state]
-        pill = QRectF(self.width() / 2 - 70, 12, 140, 34)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(15, 23, 42, 220))
-        p.drawRoundedRect(pill, 17, 17)
-        p.setBrush(QColor(STATE_COLORS[self.state]))
-        p.drawEllipse(QRectF(pill.left() + 14, pill.top() + 11, 12, 12))
-        p.setPen(QColor("white"))
-        p.drawText(
-            QRectF(pill.left() + 32, pill.top(), 100, 34),
-            Qt.AlignmentFlag.AlignVCenter,
-            label,
-        )
-        # Callout card di sisi kanan
-        y = 70.0
-        for text in self.callouts:
-            width = min(420, 16 + p.fontMetrics().horizontalAdvance(text) + 16)
-            card = QRectF(self.width() - width - 24, y, width, 36)
+        pill_w = 16 + 10 + 8 + fm.horizontalAdvance(label) + 18
+        if self.pill_visible:
+            pill = QRectF((self.width() - pill_w) / 2, 14, pill_w, 34)
+            p.setBrush(color("panel"))
+            p.setPen(QPen(color("border_strong"), 1.0))
+            p.drawRoundedRect(pill, 17, 17)
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(QColor(30, 41, 59, 235))
-            p.drawRoundedRect(card, 10, 10)
-            p.setPen(QColor("#fde68a"))
-            p.drawText(card.adjusted(14, 0, -8, 0), Qt.AlignmentFlag.AlignVCenter, text)
+            p.setBrush(color(STATE_COLORS[self.state]))
+            p.drawEllipse(QRectF(pill.left() + 16, pill.center().y() - 5, 10, 10))
+            p.setPen(color("text"))
+            p.drawText(QRectF(pill.left() + 34, pill.top(), pill_w - 34, pill.height()), Qt.AlignmentFlag.AlignVCenter, label)
+        # Kartu callout di sisi kanan, teks dipotong (elide) bila terlalu panjang
+        y = 70.0
+        for item in self.callouts:
+            text = fm.elidedText(item["text"], Qt.TextElideMode.ElideRight, CARD_MAX_W - 32)
+            width = 32 + fm.horizontalAdvance(text)
+            card = QRectF(self.width() - width - 24, y, width, 36)
+            p.setOpacity(item["alpha"])
+            p.setBrush(color("panel"))
+            p.setPen(QPen(color("border_strong"), 1.0))
+            p.drawRoundedRect(card, 12, 12)
+            p.setPen(color("text"))
+            p.drawText(card.adjusted(16, 0, -16, 0), Qt.AlignmentFlag.AlignVCenter, text)
             y += 44
+        p.setOpacity(1.0)
 
 
 def main() -> int:

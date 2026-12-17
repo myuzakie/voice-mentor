@@ -8,22 +8,23 @@ from PyQt6.QtCore import (
     QEasingCurve,
     QObject,
     QPoint,
+    QParallelAnimationGroup,
     QPointF,
     QPropertyAnimation,
     QRectF,
+    QSizeF,
     Qt,
     QTimer,
+    QVariantAnimation,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
+from PyQt6.QtGui import QGuiApplication, QRegion
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
-    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMenu,
     QPushButton,
     QScrollArea,
@@ -35,6 +36,27 @@ from PyQt6.QtWidgets import (
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ide_bridge  # noqa: E402
 import session_core  # noqa: E402
+from gui_icons import build_mascot_icon  # noqa: E402,F401  (re-export untuk tray/icon)
+from gui_context import curate_inputs, suggest_chips, tool_activity  # noqa: E402
+from gui_theme import METRICS, STR, build_qss, css, menu_qss, ui_font  # noqa: E402
+from gui_widgets import (  # noqa: E402
+    ActivityChip,
+    ChatBubble,
+    ChatView,
+    ChipRow,
+    DockWidget,
+    IconButton,
+    InputPill,
+    MascotView,
+    MorphOverlay,
+    PanelFrame,
+    PopoverMenu,
+    RepoBadge,
+    StatusIndicator,
+    ToolChip,
+    snapshot,
+    start_window_drag,
+)
 
 DEFAULT_MODEL = session_core.DEFAULT_MODEL
 FORMAT = session_core.FORMAT
@@ -57,37 +79,8 @@ _save_settings = session_core._save_settings
 _resample_pcm16 = session_core._resample_pcm16
 _compute_pcm16_level = session_core._compute_pcm16_level
 
-THEME = {
-    "panel_width": 420,
-    "panel_height": 620,
-    "panel_radius": 24,
-    "bg_panel": "#1b1b1d",
-    "border_panel": "#2c2c2f",
-    "bg_mentor_bubble": "#2a2a2d",
-    "bg_user_bubble": "#34343a",
-    "bg_tool_bubble": "#1e2530",
-    "border_tool_bubble": "#2d3b4e",
-    "text_tool": "#9cb8d9",
-    "bg_input_pill": "#242428",
-    "border_input_pill": "#35353a",
-    "bg_send_btn": "#36363c",
-    "bg_send_btn_hover": "#46464e",
-    "text_primary": "#f3f4f6",
-    "text_secondary": "#9ca3af",
-    "text_muted": "#71717a",
-    "mascot_red": "#d94b38",
-    "mascot_eye": "#f5d7cf",
-    "accent_pin": "#60a5fa",
-    "status_connected": "#22c55e",
-    "status_connecting": "#eab308",
-    "status_disconnected": "#ef4444",
-    "error_bg": "#2b1416",
-    "error_border": "#7f1d1d",
-    "error_text": "#fca5a5",
-    "font_chat": "13px",
-    "bubble_radius": 18,
-    "bubble_padding": "12px 14px",
-}
+STREAM_FLUSH_MS = 50  # throttle render markdown saat streaming
+NEAR_BOTTOM_PX = 48
 
 
 class MentorBridge(QObject):
@@ -98,6 +91,8 @@ class MentorBridge(QObject):
     mic_state_changed = pyqtSignal(bool)
     mic_level_changed = pyqtSignal(float, float)  # level, peak
     typing_changed = pyqtSignal(bool)
+    input_transcript = pyqtSignal(str, bool)  # teks, interim
+    speaking_changed = pyqtSignal(bool)
 
 
 class LiveSessionWorker(session_core.LiveSessionCore):
@@ -121,6 +116,8 @@ class LiveSessionWorker(session_core.LiveSessionCore):
             on_mic_state=bridge.mic_state_changed.emit,
             on_mic_level=bridge.mic_level_changed.emit,
             on_typing=bridge.typing_changed.emit,
+            on_input_transcript=bridge.input_transcript.emit,
+            on_speaking=bridge.speaking_changed.emit,
         )
         super().__init__(
             model=model,
@@ -132,787 +129,359 @@ class LiveSessionWorker(session_core.LiveSessionCore):
         )
 
 
-def _draw_mascot(painter: QPainter, size: int) -> None:
-    """Gambar maskot merah konsisten untuk avatar header (36px) dan bubble dock (72px)."""
-    painter.save()
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    s = float(size)
-    poly = QPolygonF([
-        QPointF(s * 0.50, s * 0.10),
-        QPointF(s * 0.90, s * 0.78),
-        QPointF(s * 0.50, s * 0.90),
-        QPointF(s * 0.10, s * 0.78),
-    ])
-    painter.setBrush(QColor(THEME["mascot_red"]))
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.drawPolygon(poly)
-
-    painter.setBrush(QColor(THEME["mascot_eye"]))
-    eye_w = max(3.0, s * 0.09)
-    eye_h = max(4.5, s * 0.145)
-    eye_y = s * 0.43
-    painter.drawEllipse(QRectF(s * 0.35 - eye_w / 2, eye_y, eye_w, eye_h))
-    painter.drawEllipse(QRectF(s * 0.65 - eye_w / 2, eye_y, eye_w, eye_h))
-    painter.restore()
-
-
-class MascotAvatar(QWidget):
-    """Avatar maskot merah 36px di header panel."""
-
-    def __init__(self, size: int = 36, parent=None):
-        super().__init__(parent)
-        self._size = size
-        self.setFixedSize(size, size)
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        _draw_mascot(painter, self._size)
-
-
-class IconButton(QPushButton):
-    """Tombol ikon vektor berbasis QPainter tanpa emoji."""
-
-    def __init__(self, kind: str, size: int = 30, parent=None):
-        super().__init__(parent)
-        self.kind = kind
-        self._size = size
-        self._active = False
-        self._hovered = False
-        self._pulse_phase = 0.0
-        self._pulse_dir = 1
-        self._pulse_timer = QTimer(self)
-        self._pulse_timer.setInterval(45)
-        self._pulse_timer.timeout.connect(self._tick_pulse)
-        self.setFixedSize(size, size)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet("QPushButton { background: transparent; border: none; }")
-
-    def set_active(self, active: bool) -> None:
-        self._active = active
-        if self.kind == "mic":
-            if active:
-                self._pulse_timer.start()
-            else:
-                self._pulse_timer.stop()
-                self._pulse_phase = 0.0
-        self.update()
-
-    def _tick_pulse(self) -> None:
-        self._pulse_phase += 0.08 * self._pulse_dir
-        if self._pulse_phase >= 1.0:
-            self._pulse_phase = 1.0
-            self._pulse_dir = -1
-        elif self._pulse_phase <= 0.0:
-            self._pulse_phase = 0.0
-            self._pulse_dir = 1
-        self.update()
-
-    def enterEvent(self, event):
-        self._hovered = True
-        self.update()
-        super().enterEvent(event)
-
-    def leaveEvent(self, event):
-        self._hovered = False
-        self.update()
-        super().leaveEvent(event)
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w = float(self.width())
-        h = float(self.height())
-        cx, cy = w / 2.0, h / 2.0
-
-        # Background
-        if self.kind == "send":
-            bg = THEME["bg_send_btn_hover"] if self._hovered else THEME["bg_send_btn"]
-            painter.setBrush(QColor(bg))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QRectF(1, 1, w - 2, h - 2))
-        elif self.kind == "plus":
-            bg = "#2c2c31" if self._hovered else "#222226"
-            painter.setBrush(QColor(bg))
-            painter.setPen(QPen(QColor(THEME["border_panel"]), 1.2))
-            painter.drawEllipse(QRectF(1, 1, w - 2, h - 2))
-        elif self.kind == "mic" and self._active:
-            ring_alpha = int(45 + 75 * self._pulse_phase)
-            painter.setBrush(QColor(217, 75, 56, ring_alpha))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QRectF(0, 0, w, h))
-            painter.setBrush(QColor(THEME["mascot_red"]))
-            painter.drawEllipse(QRectF(3, 3, w - 6, h - 6))
-        elif self._hovered:
-            painter.setBrush(QColor(255, 255, 255, 22))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawEllipse(QRectF(1, 1, w - 2, h - 2))
-
-        # Stroke color
-        if self.kind == "pin" and self._active:
-            fg = QColor(THEME["accent_pin"])
-        elif self.kind == "mic" and self._active:
-            fg = QColor("#ffffff")
-        elif self._hovered:
-            fg = QColor(THEME["text_primary"])
-        else:
-            fg = QColor(THEME["text_secondary"])
-
-        pen = QPen(fg, 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        if self.kind == "pin":
-            # Diagonal pushpin
-            painter.drawLine(QPointF(cx + 2, cy - 6), QPointF(cx + 6, cy - 2))
-            painter.drawLine(QPointF(cx + 4, cy - 4), QPointF(cx - 1, cy + 1))
-            painter.drawLine(QPointF(cx - 4, cy - 1), QPointF(cx + 1, cy + 4))
-            painter.drawLine(QPointF(cx - 2, cy + 2), QPointF(cx - 6, cy + 6))
-        elif self.kind == "menu":
-            painter.setBrush(fg)
-            painter.setPen(Qt.PenStyle.NoPen)
-            for dx in (-5.0, 0.0, 5.0):
-                painter.drawEllipse(QRectF(cx + dx - 1.4, cy - 1.4, 2.8, 2.8))
-        elif self.kind == "close":
-            r = 4.8
-            painter.drawLine(QPointF(cx - r, cy - r), QPointF(cx + r, cy + r))
-            painter.drawLine(QPointF(cx + r, cy - r), QPointF(cx - r, cy + r))
-        elif self.kind == "plus":
-            r = 5.0
-            painter.drawLine(QPointF(cx - r, cy), QPointF(cx + r, cy))
-            painter.drawLine(QPointF(cx, cy - r), QPointF(cx, cy + r))
-        elif self.kind == "send":
-            painter.drawLine(QPointF(cx, cy + 5.5), QPointF(cx, cy - 5.5))
-            painter.drawLine(QPointF(cx - 4.5, cy - 1.0), QPointF(cx, cy - 5.5))
-            painter.drawLine(QPointF(cx + 4.5, cy - 1.0), QPointF(cx, cy - 5.5))
-        elif self.kind == "mic":
-            painter.drawRoundedRect(QRectF(cx - 3.2, cy - 7.5, 6.4, 9.5), 3.2, 3.2)
-            painter.drawArc(QRectF(cx - 6.0, cy - 4.5, 12.0, 10.0), 180 * 16, 180 * 16)
-            painter.drawLine(QPointF(cx, cy + 5.5), QPointF(cx, cy + 8.5))
-            painter.drawLine(QPointF(cx - 3.5, cy + 8.5), QPointF(cx + 3.5, cy + 8.5))
-
-
-class StatusIndicator(QWidget):
-    """Subjudul status dengan titik warna (hijau/kuning/merah) dan chevron."""
+class HeaderBar(QWidget):
+    """Header panel; satu-satunya area seret jendela."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._status = "Connecting..."
-        self._dot_color = QColor(THEME["status_connecting"])
-        self.setFixedHeight(18)
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-
-        self._dot_spacer = QWidget()
-        self._dot_spacer.setFixedSize(10, 14)
-
-        self._label = QLabel(self._status)
-        self._label.setStyleSheet(
-            f"font-size: 11px; color: {THEME['text_secondary']}; border: none; background: transparent;"
-        )
-
-        self._chevron_spacer = QWidget()
-        self._chevron_spacer.setFixedSize(10, 14)
-
-        layout.addWidget(self._dot_spacer)
-        layout.addWidget(self._label)
-        layout.addWidget(self._chevron_spacer)
-        layout.addStretch()
-
-    def set_status(self, status: str) -> None:
-        self._status = status
-        self._label.setText(status)
-        if status == "Connected":
-            self._dot_color = QColor(THEME["status_connected"])
-        elif status == "Disconnected":
-            self._dot_color = QColor(THEME["status_disconnected"])
-        else:
-            self._dot_color = QColor(THEME["status_connecting"])
-        self.update()
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        dot_pos = self._dot_spacer.pos()
-        painter.setBrush(self._dot_color)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(QRectF(dot_pos.x() + 1, dot_pos.y() + 4, 7, 7))
-
-        chev_pos = self._chevron_spacer.pos()
-        pen = QPen(QColor(THEME["text_muted"]), 1.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        cx = chev_pos.x() + 4.0
-        cy = chev_pos.y() + 7.5
-        painter.drawLine(QPointF(cx - 3, cy - 1.5), QPointF(cx, cy + 1.5))
-        painter.drawLine(QPointF(cx, cy + 1.5), QPointF(cx + 3, cy - 1.5))
-
-
-class ToolBubble(QFrame):
-    """Bubble tool kecil monospace abu-biru yang bisa diciutkan/dibuka."""
-
-    def __init__(self, text: str, parent=None):
-        super().__init__(parent)
-        self._expanded = False
-        first_line = text.splitlines()[0] if text else "tool"
-        summary = first_line if len(first_line) <= 44 else first_line[:41] + "..."
-
-        self.setStyleSheet(
-            f"""
-            QFrame {{
-                background-color: {THEME['bg_tool_bubble']};
-                border: 1px solid {THEME['border_tool_bubble']};
-                border-radius: 12px;
-            }}
-            """
-        )
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 6, 10, 6)
-        layout.setSpacing(4)
-
-        self._toggle_btn = QPushButton(f"▸ {summary}")
-        self._toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._toggle_btn.setStyleSheet(
-            f"""
-            QPushButton {{
-                background: transparent;
-                border: none;
-                color: {THEME['text_tool']};
-                font-family: monospace;
-                font-size: 11px;
-                text-align: left;
-                padding: 0;
-            }}
-            """
-        )
-        self._toggle_btn.clicked.connect(lambda: self._toggle(summary))
-
-        self._detail_lbl = QLabel(text)
-        self._detail_lbl.setWordWrap(True)
-        self._detail_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._detail_lbl.setStyleSheet(
-            f"color: {THEME['text_tool']}; font-family: monospace; font-size: 11px; border: none; background: transparent;"
-        )
-        self._detail_lbl.setVisible(False)
-
-        layout.addWidget(self._toggle_btn)
-        layout.addWidget(self._detail_lbl)
-
-    def _toggle(self, summary: str) -> None:
-        self._expanded = not self._expanded
-        self._detail_lbl.setVisible(self._expanded)
-        prefix = "▾" if self._expanded else "▸"
-        self._toggle_btn.setText(f"{prefix} {summary}")
-
-
-class TypingIndicator(QWidget):
-    """Indikator mengetik tiga titik saat model memproses atau memanggil tool."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._step = 0
-        self.setFixedSize(64, 34)
-        self._timer = QTimer(self)
-        self._timer.setInterval(260)
-        self._timer.timeout.connect(self._advance)
-        self.setVisible(False)
-
-    def set_active(self, active: bool) -> None:
-        self.setVisible(active)
-        if active:
-            self._timer.start()
-        else:
-            self._timer.stop()
-
-    def _advance(self) -> None:
-        self._step = (self._step + 1) % 3
-        self.update()
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setBrush(QColor(THEME["bg_mentor_bubble"]))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(QRectF(0, 0, self.width(), self.height()), 16, 16)
-
-        for i in range(3):
-            alpha = 230 if i == self._step else 95
-            painter.setBrush(QColor(229, 231, 235, alpha))
-            x = 15 + i * 14
-            y = 14 if i == self._step else 15
-            painter.drawEllipse(QRectF(x, y, 6, 6))
-
-
-class MascotBubble(QWidget):
-    """Maskot docked 72px di tepi kanan layar."""
-
-    clicked = pyqtSignal()
-
-    def __init__(self, size: int = 72, parent=None):
-        super().__init__(parent)
-        self._size = size
-        self.setFixedSize(size, size)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._drag_offset: QPoint | None = None
-        self._press_global: QPoint | None = None
 
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        _draw_mascot(painter, self._size)
-
-    def mousePressEvent(self, event):
+    def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self._press_global = event.globalPosition().toPoint()
-            handle = self.window().windowHandle()
-            if handle is not None and handle.startSystemMove():
+            if start_window_drag(self, event):
                 self._drag_offset = None
             else:
-                self._drag_offset = self._press_global - self.window().pos()
+                self._drag_offset = event.globalPosition().toPoint() - self.window().pos()
         super().mousePressEvent(event)
 
-    def mouseMoveEvent(self, event):
+    def mouseMoveEvent(self, event) -> None:
         if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
             self.window().move(event.globalPosition().toPoint() - self._drag_offset)
         super().mouseMoveEvent(event)
 
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            moved = (
-                (event.globalPosition().toPoint() - self._press_global).manhattanLength()
-                if self._press_global is not None
-                else 0
-            )
-            self._drag_offset = None
-            self._press_global = None
-            if moved < 6:
-                self.clicked.emit()
+    def mouseReleaseEvent(self, event) -> None:
+        self._drag_offset = None
         super().mouseReleaseEvent(event)
-
-    def contextMenuEvent(self, event):
-        menu = QMenu(self)
-        menu.setStyleSheet(_dark_menu_style())
-        open_act = menu.addAction("Buka panel")
-        quit_act = menu.addAction("Keluar")
-        action = menu.exec(event.globalPos())
-        win = self.window()
-        if action == open_act and hasattr(win, "show_panel"):
-            win.show_panel()
-        elif action == quit_act:
-            QApplication.quit()
-
-
-def _dark_menu_style() -> str:
-    return f"""
-        QMenu {{
-            background-color: {THEME['bg_panel']};
-            color: {THEME['text_primary']};
-            border: 1px solid {THEME['border_panel']};
-            border-radius: 10px;
-            padding: 6px;
-        }}
-        QMenu::item {{ padding: 6px 14px; border-radius: 6px; }}
-        QMenu::item:selected {{ background-color: #2f2f35; }}
-    """
-
-
-def build_mascot_icon(size: int = 128) -> QIcon:
-    pixmap = QPixmap(size, size)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    _draw_mascot(painter, size)
-    painter.end()
-    return QIcon(pixmap)
-
-
-class MascotDock(QWidget):
-    """Dock kanan berisi maskot 72px dan tombol '+' di bawahnya."""
-
-    toggled = pyqtSignal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-
-        self.mascot = MascotBubble(size=72)
-        self.mascot.clicked.connect(self.toggled.emit)
-
-        self.plus_btn = IconButton("plus", size=28)
-        self.plus_btn.setToolTip("Buka / Tutup Panel Mentor")
-        self.plus_btn.clicked.connect(self.toggled.emit)
-
-        layout.addWidget(self.mascot, alignment=Qt.AlignmentFlag.AlignHCenter)
-        layout.addWidget(self.plus_btn, alignment=Qt.AlignmentFlag.AlignHCenter)
-
-
-class MicLevelBar(QWidget):
-    """Bar level mic dengan indikator peak sederhana untuk mendeteksi device hening."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._level = 0.0
-        self._peak = 0.0
-        self._pct = (0, 0)
-        self.setFixedHeight(5)
-        self.setToolTip("Level mic: 0% (peak: 0%)")
-
-    def set_levels(self, level: float, peak: float) -> None:
-        level = max(0.0, min(1.0, level))
-        peak = max(0.0, min(1.0, peak))
-        pct = (int(level * 100), int(peak * 100))
-        if pct == self._pct:  # hindari setToolTip + repaint untuk perubahan tak terlihat
-            return
-        self._pct = pct
-        self._level, self._peak = level, peak
-        self.setToolTip(f"Level mic: {pct[0]}% (peak: {pct[1]}%)")
-        self.update()
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w = float(self.width())
-        h = float(self.height())
-        painter.setBrush(QColor("#252529"))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawRoundedRect(QRectF(0, 0, w, h), 2.5, 2.5)
-
-        if self._level > 0.0:
-            painter.setBrush(QColor(THEME["mascot_red"]))
-            painter.drawRoundedRect(QRectF(0, 0, max(3.0, w * self._level), h), 2.5, 2.5)
-
-        if self._peak > 0.02:
-            px = min(w - 2.0, max(0.0, w * self._peak - 1.0))
-            painter.setBrush(QColor("#f5d7cf"))
-            painter.drawRect(QRectF(px, 0, 2.0, h))
 
 
 class FloatingMentorWindow(QWidget):
+    """Jendela frameless: panel chat (kiri) + dock (tepi kanan). Ukuran jendela hanya berubah di ujung animasi."""
+
     def __init__(self, worker: LiveSessionWorker, bridge: MentorBridge):
         super().__init__()
         self.worker = worker
         self.bridge = bridge
         self._pinned = True
-        self._current_mentor_label: QLabel | None = None
-        self._drag_pos: QPoint | None = None
-        self._scroll_anim: QPropertyAnimation | None = None
+        self._expanded = True
+        self._busy = False
+        self._status = "Connecting..."
+        self._has_error = False
+        self._error_text = ""
+        self._typing = False
+        self._speaking = False
+        self._activity = ""  # label singkat tool yang sedang berjalan (header)
+        self._chips: ChipRow | None = None
+        self._snapping = False
+        self._tr_final = ""
+        self._tr_interim = ""
+        self._show_all_devices = False
+        self._current_bubble: ChatBubble | None = None
+        self._stream_text = ""
+        self._stream_dirty = False
+        self._transition: QParallelAnimationGroup | None = None
 
+        self._stream_timer = QTimer(self)
+        self._stream_timer.setSingleShot(True)
+        self._stream_timer.setInterval(STREAM_FLUSH_MS)
+        self._stream_timer.timeout.connect(self._flush_stream)
+        self._snap_timer = QTimer(self)
+        self._snap_timer.setSingleShot(True)
+        self._snap_timer.setInterval(160)
+        self._snap_timer.timeout.connect(self._snap_to_edge)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self._init_flags()
+        self.setStyleSheet(build_qss())
+        self.setFont(ui_font(METRICS["font_body"]))
         self._build_ui()
         self._connect_signals()
+        self._apply_mode(True)
+        self.dock.set_compact_now(True)
+        self._apply_mask()
+        self._update_attached()
+        self._notify_overlay_pill(False)
+        self._show_empty_state()
 
-    def _init_flags(self):
+    # --- konstruksi ---------------------------------------------------------
+
+    def _init_flags(self) -> None:
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if self._pinned:
             flags |= Qt.WindowType.WindowStaysOnTopHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
 
-    def _build_ui(self):
-        root_layout = QHBoxLayout(self)
-        root_layout.setContentsMargins(16, 16, 12, 16)
-        root_layout.setSpacing(12)
+    def _build_ui(self) -> None:
+        self.panel = PanelFrame(self)
+        self.dock = DockWidget(self)
+        self.morph = MorphOverlay(self)
 
-        self.drawer = QFrame()
-        self.drawer.setFixedSize(THEME["panel_width"], THEME["panel_height"])
-        self.drawer.setStyleSheet(
-            f"""
-            QFrame#mentorPanel {{
-                background-color: {THEME['bg_panel']};
-                border: 1px solid {THEME['border_panel']};
-                border-radius: {THEME['panel_radius']}px;
-                color: {THEME['text_primary']};
-            }}
-            """
-        )
-        self.drawer.setObjectName("mentorPanel")
+        root = QVBoxLayout(self.panel.content)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(12)
 
-        shadow = QGraphicsDropShadowEffect(self.drawer)
-        shadow.setBlurRadius(28)
-        shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 150))
-        self.drawer.setGraphicsEffect(shadow)
-
-        drawer_layout = QVBoxLayout(self.drawer)
-        drawer_layout.setContentsMargins(18, 16, 18, 14)
-        drawer_layout.setSpacing(10)
-
-        # Header
-        header = QHBoxLayout()
-        header.setSpacing(10)
-
-        avatar = MascotAvatar(size=36)
+        header = HeaderBar()
+        h = QHBoxLayout(header)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(10)
+        self.avatar = MascotView(size=34)
         title_box = QVBoxLayout()
-        title_box.setSpacing(1)
-        title = QLabel("Repo Mentor")
-        title.setStyleSheet(
-            f"font-size: 15px; font-weight: 700; color: {THEME['text_primary']}; border: none; background: transparent;"
-        )
+        title_box.setSpacing(2)
+        title = QLabel(STR["app_title"])
+        title.setFont(ui_font(METRICS["font_title"], ui_font().Weight.DemiBold))
+        title.setStyleSheet(f"color: {css('text')};")
         self.status_indicator = StatusIndicator()
         title_box.addWidget(title)
         title_box.addWidget(self.status_indicator)
 
-        self.reconnect_btn = QPushButton("Reconnect")
-        self.reconnect_btn.setFixedHeight(26)
-        self.reconnect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.reconnect_btn.setToolTip("Sambungkan ulang ke Gemini Live")
-        self.reconnect_btn.setStyleSheet(
-            f"""
-            QPushButton {{
-                background-color: {THEME['error_bg']};
-                color: {THEME['error_text']};
-                border-radius: 10px;
-                border: 1px solid {THEME['error_border']};
-                padding: 0 10px;
-                font-size: 11px;
-                font-weight: 600;
-            }}
-            QPushButton:hover {{ background-color: #3f181c; }}
-            """
-        )
-        self.reconnect_btn.clicked.connect(self._on_reconnect)
-        self.reconnect_btn.setVisible(False)
-
-        self.pin_btn = IconButton("pin", size=30)
-        self.pin_btn.setToolTip("Toggle Always on Top")
+        self.pin_btn = IconButton("pin", size=32, icon_px=18)
+        self.pin_btn.setToolTip(STR["tip_pin"])
         self.pin_btn.set_active(self._pinned)
-        self.pin_btn.clicked.connect(self._toggle_pin)
+        self.menu_btn = IconButton("ellipsis", size=32, icon_px=18)
+        self.menu_btn.setToolTip(STR["tip_more"])
+        self.close_btn = IconButton("x", size=32, icon_px=18)
+        self.close_btn.setToolTip(STR["tip_close"])
 
-        self.menu_btn = IconButton("menu", size=30)
-        self.menu_btn.setToolTip("Menu")
-        self.menu_btn.clicked.connect(self._open_menu)
+        h.addWidget(self.avatar)
+        h.addLayout(title_box)
+        h.addStretch()
+        h.addWidget(self.pin_btn)
+        h.addWidget(self.menu_btn)
+        h.addWidget(self.close_btn)
+        root.addWidget(header)
+        repo = session_core.tools.REPO_ROOT
+        root.addWidget(RepoBadge(repo.name, str(repo)), alignment=Qt.AlignmentFlag.AlignLeft)
 
-        close_btn = IconButton("close", size=30)
-        close_btn.setToolTip("Kecilkan ke maskot")
-        close_btn.clicked.connect(self._toggle_drawer)
-
-        header.addWidget(avatar)
-        header.addLayout(title_box)
-        header.addStretch()
-        header.addWidget(self.reconnect_btn)
-        header.addWidget(self.pin_btn)
-        header.addWidget(self.menu_btn)
-        header.addWidget(close_btn)
-        drawer_layout.addLayout(header)
-
-        # Error banner (lengkap, word-wrap)
+        self.error_bar = QWidget()
+        self.error_bar.setObjectName("errorBar")
+        eb = QHBoxLayout(self.error_bar)
+        eb.setContentsMargins(12, 8, 8, 8)
+        eb.setSpacing(8)
         self.error_lbl = QLabel("")
+        self.error_lbl.setObjectName("errorBanner")
         self.error_lbl.setWordWrap(True)
         self.error_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.error_lbl.setStyleSheet(
-            f"""
-            background-color: {THEME['error_bg']};
-            color: {THEME['error_text']};
-            border: 1px solid {THEME['error_border']};
-            border-radius: 12px;
-            padding: 8px 12px;
-            font-size: 11px;
-            """
-        )
-        self.error_lbl.setVisible(False)
-        drawer_layout.addWidget(self.error_lbl)
+        self.reconnect_btn = QPushButton(STR["reconnect"])
+        self.reconnect_btn.setObjectName("reconnect")
+        self.reconnect_btn.setFixedHeight(26)
+        self.reconnect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        eb.addWidget(self.error_lbl, stretch=1)
+        eb.addWidget(self.reconnect_btn)
+        self.error_bar.setVisible(False)
+        root.addWidget(self.error_bar)
 
-        # Chat area
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setStyleSheet(
-            """
-            QScrollArea { border: none; background: transparent; }
-            QScrollBar:vertical { background: transparent; width: 6px; margin: 2px; }
-            QScrollBar::handle:vertical { background: #38383e; border-radius: 3px; min-height: 24px; }
-            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-            """
-        )
-        self.chat_container = QWidget()
-        self.chat_container.setStyleSheet("background: transparent;")
-        self.chat_layout = QVBoxLayout(self.chat_container)
-        self.chat_layout.setContentsMargins(2, 4, 4, 4)
-        self.chat_layout.setSpacing(10)
-        self.chat_layout.addStretch()
+        self.scroll.viewport().setAutoFillBackground(False)
+        self.chat = ChatView()
+        self.scroll.setWidget(self.chat)
+        self.chat.setAutoFillBackground(False)  # QScrollArea.setWidget mengaktifkannya
+        root.addWidget(self.scroll, stretch=1)
 
-        self.typing_indicator = TypingIndicator()
-        self.chat_layout.addWidget(self.typing_indicator, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.activity_chip = ActivityChip()
+        self.activity_chip.setVisible(False)
+        root.addWidget(self.activity_chip, alignment=Qt.AlignmentFlag.AlignLeft)
 
-        self.scroll.setWidget(self.chat_container)
-        drawer_layout.addWidget(self.scroll, stretch=1)
+        self.transcript = QLabel("")
+        self.transcript.setObjectName("transcript")
+        self.transcript.setWordWrap(True)
+        self.transcript.setMaximumHeight(44)
+        self.transcript.setVisible(False)
+        root.addWidget(self.transcript)
 
-        # Footer input pill + send button
-        input_row = QHBoxLayout()
-        input_row.setSpacing(8)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.pill = InputPill()
+        self.input_box = self.pill.edit
+        self.mic_btn = IconButton("mic-off", size=56, variant="mic", icon_px=24)
+        row.addWidget(self.pill, stretch=1)
+        row.addWidget(self.mic_btn)
+        root.addLayout(row)
 
-        input_pill = QFrame()
-        input_pill.setFixedHeight(48)
-        input_pill.setObjectName("inputPill")
-        input_pill.setStyleSheet(
-            f"""
-            QFrame#inputPill {{
-                background-color: {THEME['bg_input_pill']};
-                border: 1px solid {THEME['border_input_pill']};
-                border-radius: 24px;
-            }}
-            """
-        )
-        pill_layout = QHBoxLayout(input_pill)
-        pill_layout.setContentsMargins(16, 4, 6, 4)
-        pill_layout.setSpacing(6)
-
-        self.input_box = QLineEdit()
-        self.input_box.setPlaceholderText("Tanya kode atau klik mic...")
-        self.input_box.setStyleSheet(
-            f"""
-            QLineEdit {{
-                background: transparent;
-                border: none;
-                color: {THEME['text_primary']};
-                font-size: 13px;
-            }}
-            """
-        )
-        self.input_box.returnPressed.connect(self._on_send_text)
-
-        self.mic_btn = IconButton("mic", size=34)
-        self.mic_btn.setCheckable(True)
-        self.mic_btn.setToolTip("Aktifkan / Matikan Mikrofon")
-        self.mic_btn.clicked.connect(self._on_toggle_mic)
-
-        pill_layout.addWidget(self.input_box, stretch=1)
-        pill_layout.addWidget(self.mic_btn)
-
-        send_btn = IconButton("send", size=44)
-        send_btn.setToolTip("Kirim teks")
-        send_btn.clicked.connect(self._on_send_text)
-
-        input_row.addWidget(input_pill, stretch=1)
-        input_row.addWidget(send_btn)
-        drawer_layout.addLayout(input_row)
-
-        self.mic_level_bar = MicLevelBar()
-        drawer_layout.addWidget(self.mic_level_bar)
-
-        mode_label = "half-duplex" if self.worker.half_duplex else "full-duplex"
-        self.meta_lbl = QLabel(f"{self.worker.model} · {mode_label}")
+        self.meta_lbl = QLabel()
         self.meta_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.meta_lbl.setStyleSheet(
-            f"font-size: 11px; color: {THEME['text_muted']}; border: none; background: transparent;"
-        )
-        drawer_layout.addWidget(self.meta_lbl)
+        self.meta_lbl.setFont(ui_font(METRICS["font_footer"]))
+        self.meta_lbl.setStyleSheet(f"color: {css('text_secondary')};")
+        root.addWidget(self.meta_lbl)
+        self._update_meta_label()
+        self._refresh_state()
 
-        self.dock = MascotDock()
+    def _connect_signals(self) -> None:
+        b = self.bridge
+        b.status_changed.connect(self._on_status_changed)
+        b.error_occurred.connect(self._on_error_occurred)
+        b.append_bubble.connect(self.add_bubble)
+        b.stream_mentor_delta.connect(self._on_mentor_delta)
+        b.mic_state_changed.connect(self._sync_mic_ui)
+        b.mic_level_changed.connect(lambda lvl, _peak: self.mic_btn.set_level(lvl))
+        b.input_transcript.connect(self._on_input_transcript)
+        b.speaking_changed.connect(self._on_speaking_changed)
+        b.typing_changed.connect(self._on_typing_changed)
+        self.reconnect_btn.clicked.connect(self._on_reconnect)
+        self.pin_btn.clicked.connect(self._toggle_pin)
+        self.menu_btn.clicked.connect(lambda: self._open_settings(self.menu_btn))
+        self.status_indicator.clicked.connect(lambda: self._open_settings(self.status_indicator))
+        self.close_btn.clicked.connect(self.hide_to_mascot)
+        self.mic_btn.clicked.connect(self._on_mic_clicked)
+        self.pill.submitted.connect(self.worker.send_text_message)
         self.dock.toggled.connect(self._toggle_drawer)
+        self.dock.plus_clicked.connect(self._open_dock_menu)
 
-        root_layout.addWidget(self.drawer)
-        root_layout.addWidget(self.dock, alignment=Qt.AlignmentFlag.AlignVCenter)
+    # --- geometri & morph ---------------------------------------------------
 
-        self.add_bubble("mentor", f"Siap membedah {session_core.tools.REPO_ROOT.name}. Nyalakan mic atau ketik pertanyaan.")
+    def _target_size(self, expanded: bool) -> tuple[int, int]:
+        if expanded:
+            s = METRICS["shadow"]
+            return s + METRICS["panel_w"] + METRICS["dock_gap"] + self.dock.width(), METRICS["panel_h"] + 2 * s
+        return self.dock.width(), self.dock.height()
 
-    def _connect_signals(self):
-        self.bridge.status_changed.connect(self._on_status_changed)
-        self.bridge.error_occurred.connect(self._on_error_occurred)
-        self.bridge.append_bubble.connect(self.add_bubble)
-        self.bridge.stream_mentor_delta.connect(self._on_mentor_delta)
-        self.bridge.mic_state_changed.connect(self._sync_mic_ui)
-        self.bridge.mic_level_changed.connect(self._on_mic_level)
-        self.bridge.typing_changed.connect(self._on_typing_changed)
-
-    def _on_status_changed(self, status: str):
-        self.status_indicator.set_status(status)
-        self.reconnect_btn.setVisible(status == "Disconnected")
-        if status == "Disconnected":
-            self.typing_indicator.set_active(False)
-
-    def _on_error_occurred(self, err: str):
-        if err:
-            self.error_lbl.setText(err)
-            self.error_lbl.setVisible(True)
-            self.typing_indicator.set_active(False)
+    def _apply_mode(self, expanded: bool) -> None:
+        """Ganti ukuran jendela dengan menjaga tepi kanan dan titik tengah vertikal (dock tidak bergeser)."""
+        g = self.geometry()
+        right, cy = g.x() + g.width(), g.y() + g.height() // 2
+        w, h = self._target_size(expanded)
+        screen = (QGuiApplication.screenAt(QPoint(right - 1, cy)) or QGuiApplication.primaryScreen()).availableGeometry()
+        y = max(screen.top(), min(cy - h // 2, screen.bottom() + 1 - h))
+        self._expanded = expanded
+        self.setFixedSize(w, h)
+        self.move(right - w, y)
+        self.dock.move(w - self.dock.width(), (h - self.dock.height()) // 2)
+        if expanded:
+            self.panel.move(0, 0)
         else:
-            self.error_lbl.clear()
-            self.error_lbl.setVisible(False)
+            self.clearMask()
+        self.panel.setVisible(expanded)
+        self._update_attached()
 
-    def _on_reconnect(self):
-        self._on_error_occurred("")
-        self.worker.start()
+    def _mascot_origin(self) -> QPointF:
+        m = self.dock.mascot
+        return QPointF(m.mapTo(self, QPoint(m.width() // 2, m.height() // 2)))
 
-    def _on_mic_level(self, level: float, peak: float):
-        self.mic_level_bar.set_levels(level, peak)
+    def _apply_mask(self) -> None:
+        """Saat panel terbuka, hanya panel + handle yang menerima mouse; sisa area dock tembus ke bawah."""
+        handle = self.dock.handle_rect()
+        handle.translate(self.dock.pos())
+        self.setMask(QRegion(self.panel.geometry()).united(QRegion(handle)))
 
-    def _on_typing_changed(self, active: bool):
-        self.typing_indicator.set_active(active)
-        if active:
-            self._scroll_to_bottom()
+    def _start_transition(self, forward: bool, on_done) -> None:
+        """Morph panel (scale+fade) dan bentuk dock berjalan paralel; grup dibuang otomatis setelah selesai."""
+        if self._transition is not None:
+            self._transition.stop()
+        morph = QVariantAnimation(self)
+        morph.setDuration(METRICS["anim_morph_ms"])
+        morph.setStartValue(0.0 if forward else 1.0)
+        morph.setEndValue(1.0 if forward else 0.0)
+        morph.setEasingCurve(QEasingCurve.Type.OutCubic)
+        morph.valueChanged.connect(lambda v: self.morph.set_progress(float(v)))
+        group = QParallelAnimationGroup(self)
+        group.addAnimation(morph)
+        group.addAnimation(self.dock.transition(compact=forward))
 
-    def _open_menu(self):
-        menu = QMenu(self)
-        menu.setStyleSheet(_dark_menu_style())
-        reconnect_act = menu.addAction("Reconnect")
+        def _finished() -> None:
+            self.morph.end()
+            self._transition = None
+            on_done()
 
-        mic_menu = menu.addMenu("Mikrofon")
-        mic_menu.setStyleSheet(_dark_menu_style())
-        mic_actions = {}
-        try:
-            devices = self.worker.list_input_devices()
-        except Exception:
-            devices = []
-        if not devices:
-            empty_act = mic_menu.addAction("(Tidak ada device input)")
-            empty_act.setEnabled(False)
-        else:
-            for idx, name in devices:
-                act = mic_menu.addAction(f"[{idx}] {name}")
-                act.setCheckable(True)
-                act.setChecked(idx == self.worker.active_device_index)
-                mic_actions[act] = (idx, name)
+        group.finished.connect(_finished)
+        self._transition = group
+        group.start(QParallelAnimationGroup.DeletionPolicy.DeleteWhenStopped)
 
-        half_duplex_act = menu.addAction("Half-duplex")
-        half_duplex_act.setCheckable(True)
-        half_duplex_act.setChecked(self.worker.half_duplex)
+    def _expand(self) -> None:
+        self._busy = True
+        self._notify_overlay_pill(False)
+        self._apply_mode(True)
+        self.panel.show()
+        pm = snapshot(self.panel)
+        self.panel.hide()
+        self.morph.begin(pm, self.panel.pos(), self._mascot_origin())
 
-        clear_act = menu.addAction("Bersihkan Chat")
-        hide_act = menu.addAction("Sembunyikan ke maskot")
-        menu.addSeparator()
-        quit_act = menu.addAction("Keluar")
-        action = menu.exec(self.menu_btn.mapToGlobal(QPoint(0, self.menu_btn.height() + 4)))
-        if action in mic_actions:
-            idx, name = mic_actions[action]
-            self.worker.switch_input_device(idx, name)
-        elif action == half_duplex_act:
-            self.worker.set_half_duplex(half_duplex_act.isChecked())
-            self._update_meta_label()
-        elif action == reconnect_act:
-            self._on_reconnect()
-        elif action == clear_act:
-            self._clear_chat()
-        elif action == hide_act:
-            self.hide_to_mascot()
-        elif action == quit_act:
-            QApplication.quit()
+        def _done() -> None:
+            self.panel.show()
+            self._apply_mask()
+            self._busy = False
+            self.input_box.setFocus()
 
-    def _update_meta_label(self):
-        mode_label = "half-duplex" if self.worker.half_duplex else "full-duplex"
-        self.meta_lbl.setText(f"{self.worker.model} · {mode_label}")
+        self._start_transition(True, _done)
 
-    def show_panel(self):
-        self.drawer.setVisible(True)
-        self.adjustSize()
+    def _collapse(self) -> None:
+        self._busy = True
+        self.clearMask()
+        pm = snapshot(self.panel)
+        self.panel.hide()
+        self.morph.begin(pm, self.panel.pos(), self._mascot_origin())
+        self.morph.set_progress(1.0)
+
+        def _done() -> None:
+            self._apply_mode(False)
+            self._notify_overlay_pill(True)
+            self._busy = False
+
+        self._start_transition(False, _done)
+
+    # --- tepi layar: dock menempel (sudut siku) / melayang (membulat) + magnetic snap ---
+
+    def _screen_geometry(self):
+        return (QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()).availableGeometry()
+
+    def _edge_gap(self) -> int:
+        return self._screen_geometry().right() + 1 - (self.x() + self.width())
+
+    def _update_attached(self) -> None:
+        self.dock.set_attached(abs(self._edge_gap()) <= 1)
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._update_attached()
+        if self.isVisible() and not self._busy and not self._snapping:
+            self._snap_timer.start()  # debounce: baru snap setelah drag berhenti
+
+    def _snap_to_edge(self) -> None:
+        """Tarik ke tepi kanan bila dilepas dalam jarak snap. Lewati selagi tombol mouse masih ditekan
+        (drag WM xcb belum selesai) agar tidak berebut posisi dengan window manager."""
+        if QGuiApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            self._snap_timer.start()
+            return
+        gap = self._edge_gap()
+        if gap == 0 or abs(gap) > METRICS["snap_px"]:
+            return
+        self._snapping = True
+        anim = QPropertyAnimation(self, b"pos", self)
+        anim.setDuration(METRICS["snap_ms"])
+        anim.setStartValue(self.pos())
+        anim.setEndValue(QPoint(self.x() + gap, self.y()))
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def _done() -> None:
+            self._snapping = False
+            self._update_attached()
+
+        anim.finished.connect(_done)
+        anim.start(QPropertyAnimation.DeletionPolicy.DeleteWhenStopped)
+
+    def _toggle_drawer(self) -> None:
+        if self._busy:
+            return
+        self._collapse() if self._expanded else self._expand()
+
+    def show_panel(self) -> None:
+        if not self._expanded and not self._busy:
+            self._expand()
         self.show()
         self.raise_()
         self.activateWindow()
 
-    def hide_to_mascot(self):
-        self.drawer.setVisible(False)
-        self.adjustSize()
+    def hide_to_mascot(self) -> None:
+        if self._expanded and not self._busy:
+            self._collapse()
 
-    def _clear_chat(self):
-        self._current_mentor_label = None
-        while self.chat_layout.count() > 2:
-            item = self.chat_layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape and self._expanded:
+            self.hide_to_mascot()
+        else:
+            super().keyPressEvent(event)
 
-    def _toggle_pin(self):
+    def _toggle_pin(self) -> None:
         self._pinned = not self._pinned
         self.pin_btn.set_active(self._pinned)
         pos = self.pos()
@@ -920,110 +489,286 @@ class FloatingMentorWindow(QWidget):
         self.move(pos)
         self.show()
 
-    def _toggle_drawer(self):
-        self.drawer.setVisible(not self.drawer.isVisible())
-        self.adjustSize()
+    # --- popover ------------------------------------------------------------
 
-    def _on_toggle_mic(self):
-        self.worker.set_mic_enabled(self.mic_btn.isChecked())
+    @staticmethod
+    def _global_rect(w: QWidget) -> QRectF:
+        return QRectF(QPointF(w.mapToGlobal(QPoint(0, 0))), QSizeF(w.size()))
 
-    def _sync_mic_ui(self, active: bool):
-        self.mic_btn.setChecked(active)
-        self.mic_btn.set_active(active)
+    def show_context_menu(self, entries: list[tuple], global_pos: QPoint) -> None:
+        PopoverMenu(entries, self).popup_at(None, "free", global_pos)
 
-    def _on_send_text(self):
-        txt = self.input_box.text().strip()
-        if not txt:
-            return
-        self.input_box.clear()
-        self.worker.send_text_message(txt)
+    def _curate_inputs(self, devices: list[tuple[int, str]]) -> tuple[list[tuple[int, str, str]], bool]:
+        """Data API Qt (QMediaDevices) -> gui_context.curate_inputs; QtMultimedia di-import lazy hanya saat menu dibuka."""
+        known_in: dict[str, str] = {}
+        known_out: set[str] = set()
+        try:
+            from PyQt6.QtMultimedia import QMediaDevices
 
-    def add_bubble(self, role: str, text: str):
-        insert_idx = max(0, self.chat_layout.count() - 2)
-        if role == "tool":
-            bubble = ToolBubble(text)
-            self.chat_layout.insertWidget(insert_idx, bubble, alignment=Qt.AlignmentFlag.AlignLeft)
-            self._current_mentor_label = None
-            self._scroll_to_bottom()
-            return
+            known_in = {bytes(d.id()).decode(errors="ignore"): d.description() for d in QMediaDevices.audioInputs()}
+            known_out = {bytes(d.id()).decode(errors="ignore") for d in QMediaDevices.audioOutputs()}
+        except Exception:
+            pass
+        rows = curate_inputs(devices, known_in, known_out, self.worker.active_device_index, self._show_all_devices)
+        return rows, bool(known_out)
 
-        lbl = QLabel(text)
-        lbl.setWordWrap(True)
-        lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-
-        if role == "user":
-            lbl.setStyleSheet(
-                f"""
-                background-color: {THEME['bg_user_bubble']};
-                color: {THEME['text_primary']};
-                border-radius: {THEME['bubble_radius']}px;
-                padding: {THEME['bubble_padding']};
-                font-size: {THEME['font_chat']};
-                margin-left: 56px;
-                """
+    def _open_settings(self, anchor: QWidget, side: str = "below") -> None:
+        try:
+            devices = self.worker.list_input_devices()
+        except Exception:
+            devices = []
+        rows, can_filter = self._curate_inputs(devices)
+        entries: list[tuple] = [("section", STR["section_mic"])]
+        if not rows:
+            entries.append(("item", None, STR["no_input_device"], None, None, False))
+        for idx, label, name in rows:
+            entries.append(
+                ("item", None, label, lambda i=idx, n=name: self.worker.switch_input_device(i, n),
+                 idx == self.worker.active_device_index, True, name)
             )
-            align = Qt.AlignmentFlag.AlignRight
-            self._current_mentor_label = None
+        if can_filter:
+            entries.append(
+                ("item", None, STR["show_all_devices"], lambda: self._toggle_show_all(anchor, side),
+                 self._show_all_devices, True)
+            )
+        half = self.worker.half_duplex
+        entries += [
+            ("sep",),
+            ("section", STR["section_audio"]),
+            ("item", None, STR["mode_half"], lambda: self._set_half_duplex(True), half, True, STR["mode_half_desc"]),
+            ("item", None, STR["mode_full"], lambda: self._set_half_duplex(False), not half, True, STR["mode_full_desc"]),
+            ("sep",),
+            ("section", STR["section_actions"]),
+            ("item", "refresh", STR["reconnect"], self._on_reconnect, None, True),
+            ("item", "trash", STR["clear_chat"], self._clear_chat, None, True),
+            ("item", "minimize", STR["collapse"], self.hide_to_mascot, None, True),
+            ("item", "power", STR["quit"], QApplication.quit, None, True),
+        ]
+        PopoverMenu(entries, self).popup_at(self._global_rect(anchor), side)
+
+    def _toggle_show_all(self, anchor: QWidget, side: str) -> None:
+        self._show_all_devices = not self._show_all_devices
+        self._open_settings(anchor, side)
+
+    def _open_dock_menu(self) -> None:
+        entries = [
+            ("caption", STR["dock_caption"]),
+            ("sep",),
+            ("item", "settings", STR["dock_settings"], lambda: self._open_settings(self.dock.plus_btn, "left"), None, True),
+        ]
+        PopoverMenu(entries, self).popup_at(self._global_rect(self.dock.plus_btn), "left")
+
+    def _set_half_duplex(self, enabled: bool) -> None:
+        self.worker.set_half_duplex(enabled)
+        self._update_meta_label()
+
+    # --- state terpadu (header + mascot + tombol mic) -----------------------
+
+    def _conv_state(self) -> str:
+        """Idle | listening | thinking | tool | speaking | error."""
+        if self._has_error or self._status == "Disconnected":
+            return "error"
+        if self._activity:
+            return "tool"
+        if self._typing:
+            return "thinking"
+        if self._speaking:
+            return "speaking"
+        if self.mic_btn.isChecked():
+            return "listening"
+        return "idle"
+
+    def _refresh_state(self) -> None:
+        st = self._conv_state()
+        mascot = "thinking" if st == "tool" else st
+        self.avatar.set_state(mascot)
+        self.dock.mascot.set_state(mascot)
+        detail = {
+            "tool": self._activity or STR["detail_tool"],
+            "thinking": STR["detail_thinking"],
+            "speaking": STR["detail_speaking"],
+            "listening": STR["detail_listening"],
+        }.get(st, "")
+        self.status_indicator.set_detail(detail)
+        self.activity_chip.setVisible(bool(self._activity))
+        mode = "speaking" if self._speaking else ("listening" if self.mic_btn.isChecked() else "off")
+        self.mic_btn.set_mic_mode(mode)
+        self.mic_btn.setEnabled(self._status != "Disconnected")
+        self.mic_btn.setToolTip(
+            {"speaking": STR["tip_stop"], "listening": STR["tip_mic_on"]}.get(mode, STR["tip_mic_off"])
+        )
+
+    def _refresh_banner(self) -> None:
+        disconnected = self._status == "Disconnected"
+        msg = self._error_text or (STR["disconnected_msg"] if disconnected else "")
+        self.error_lbl.setText(msg)
+        self.error_bar.setVisible(bool(msg))
+        self.reconnect_btn.setVisible(disconnected)
+
+    def _on_status_changed(self, status: str) -> None:
+        self._status = status
+        self.status_indicator.set_status(status)
+        if status == "Disconnected":
+            self._typing = self._speaking = False
+            self._activity = ""
+            self.chat.set_typing(False)
+        self._refresh_banner()
+        self._refresh_state()
+
+    def _on_error_occurred(self, err: str) -> None:
+        self._error_text = err
+        self._has_error = bool(err)
+        if err:
+            self._typing = False
+            self._activity = ""
+            self.chat.set_typing(False)
+        self._refresh_banner()
+        self._refresh_state()
+
+    def _on_reconnect(self) -> None:
+        self._on_error_occurred("")
+        self.worker.start()
+
+    def _on_typing_changed(self, active: bool) -> None:
+        if active:
+            self._commit_transcript()
         else:
-            lbl.setStyleSheet(
-                f"""
-                background-color: {THEME['bg_mentor_bubble']};
-                color: {THEME['text_primary']};
-                border-radius: {THEME['bubble_radius']}px;
-                padding: {THEME['bubble_padding']};
-                font-size: {THEME['font_chat']};
-                margin-right: 36px;
-                """
-            )
-            align = Qt.AlignmentFlag.AlignLeft
-            self._current_mentor_label = lbl
+            self._activity = ""
+        stick = self._near_bottom()
+        self._typing = active
+        self.chat.set_typing(active)
+        self._scroll_if(stick or active)
+        self._refresh_state()
 
-        self.chat_layout.insertWidget(insert_idx, lbl, alignment=align)
-        self._scroll_to_bottom()
+    def _on_speaking_changed(self, speaking: bool) -> None:
+        self._speaking = speaking
+        self._refresh_state()
 
-    def _on_mentor_delta(self, delta: str):
-        if self._current_mentor_label is None:
+    def _on_mic_clicked(self) -> None:
+        if self._speaking:
+            self.worker.stop_speaking()  # saat tutor bicara, tombol mic = Berhenti
+        else:
+            self.worker.set_mic_enabled(self.mic_btn.isChecked())
+
+    def _sync_mic_ui(self, active: bool) -> None:
+        self.mic_btn.setChecked(active)
+        if not active:
+            self._commit_transcript()
+        self._refresh_state()
+
+    def _update_meta_label(self) -> None:
+        half = self.worker.half_duplex
+        self.meta_lbl.setText(f"{self.worker.model} · {STR['mode_half'] if half else STR['mode_full']}")
+        self.meta_lbl.setToolTip(STR["mode_half_desc"] if half else STR["mode_full_desc"])
+
+    # --- transkrip suara pengguna -------------------------------------------
+
+    def _on_input_transcript(self, text: str, interim: bool) -> None:
+        if interim:
+            self._tr_interim = text
+        else:
+            self._tr_final += text
+            self._tr_interim = ""
+        live = (self._tr_final + self._tr_interim).strip()
+        self.transcript.setText(STR["transcript_hint"].format(text=live[-160:]))
+        self.transcript.setVisible(bool(live))
+
+    def _commit_transcript(self) -> None:
+        """Ubah transkrip hidup menjadi bubble user final (dipanggil saat tutor mulai merespons)."""
+        text = (self._tr_final + self._tr_interim).strip()
+        self._tr_final = self._tr_interim = ""
+        self.transcript.setVisible(False)
+        if text:
+            self.add_bubble("user", text)
+
+    def _notify_overlay_pill(self, visible: bool) -> None:
+        """Kapsul status overlay disembunyikan saat panel terbuka (status sudah ada di header). Best-effort."""
+        ide_bridge.send_overlay({"type": "pill", "visible": visible})
+
+    # --- chat ---------------------------------------------------------------
+
+    def _near_bottom(self) -> bool:
+        bar = self.scroll.verticalScrollBar()
+        return bar.maximum() - bar.value() <= NEAR_BOTTOM_PX
+
+    def _scroll_if(self, stick: bool) -> None:
+        if stick:
+            QTimer.singleShot(0, self._scroll_to_bottom)
+
+    def _scroll_to_bottom(self) -> None:
+        bar = self.scroll.verticalScrollBar()
+        bar.setValue(bar.maximum())
+
+    def _show_empty_state(self) -> None:
+        self.add_bubble("mentor", STR["greeting"].format(repo=session_core.tools.REPO_ROOT.name))
+        self._chips = ChipRow(suggest_chips(session_core.tools.REPO_ROOT))
+        self._chips.chosen.connect(self._on_chip)
+        self.chat.add_item(self._chips)
+
+    def _drop_chips(self) -> None:
+        if self._chips is not None:
+            self.chat.remove_item(self._chips)
+            self._chips = None
+
+    def _on_chip(self, prompt: str) -> None:
+        self._drop_chips()
+        self.worker.send_text_message(prompt)
+
+    def _clear_chat(self) -> None:
+        self._stream_timer.stop()
+        self._stream_dirty = False
+        self._current_bubble = None
+        self._stream_text = ""
+        self._chips = None
+        self.chat.clear()
+        self._show_empty_state()
+
+    def add_bubble(self, role: str, text: str) -> None:
+        self._flush_stream()
+        if role != "user":
+            self._commit_transcript()
+        else:
+            self._drop_chips()
+        if role == "mentor" and not text:  # core membuka giliran dengan teks kosong; bubble dibuat saat delta pertama
+            self._current_bubble = None
+            return
+        stick = self._near_bottom()
+        if role == "tool":
+            self._activity, full = tool_activity(text)
+            self.activity_chip.set_text(full)
+            self._refresh_state()
+            self.chat.add_item(ToolChip(text))
+            self._current_bubble = None
+        else:
+            kind = "user" if role == "user" else "mentor"
+            if kind == "mentor" and self._activity:
+                self._activity = ""
+                self._refresh_state()
+            bubble = ChatBubble(kind, text)
+            self.chat.add_item(bubble)
+            self._current_bubble = bubble if kind == "mentor" else None
+            self._stream_text = text if kind == "mentor" else ""
+        self._scroll_if(stick)
+
+    def _on_mentor_delta(self, delta: str) -> None:
+        self._commit_transcript()
+        if self._current_bubble is None:
             self.add_bubble("mentor", delta)
             return
-        self._current_mentor_label.setText(self._current_mentor_label.text() + delta)
-        self._scroll_to_bottom()
+        self._stream_text += delta
+        self._stream_dirty = True
+        if not self._stream_timer.isActive():
+            self._stream_timer.start()
 
-    def _scroll_to_bottom(self):
-        QTimer.singleShot(15, self._animate_scroll_to_bottom)
-
-    def _animate_scroll_to_bottom(self):
-        bar = self.scroll.verticalScrollBar()
-        target = bar.maximum()
-        if bar.value() >= target:
+    def _flush_stream(self) -> None:
+        if not self._stream_dirty or self._current_bubble is None:
             return
-        if self._scroll_anim is not None:
-            self._scroll_anim.stop()
-        anim = QPropertyAnimation(bar, b"value", self)
-        anim.setDuration(140)
-        anim.setStartValue(bar.value())
-        anim.setEndValue(target)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        anim.start()
-        self._scroll_anim = anim
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            handle = self.windowHandle()
-            if handle is not None and handle.startSystemMove():
-                self._drag_pos = None
-            else:
-                self._drag_pos = event.globalPosition().toPoint() - self.pos()
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event):
-        if self._drag_pos is not None and (event.buttons() & Qt.MouseButton.LeftButton):
-            self.move(event.globalPosition().toPoint() - self._drag_pos)
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_pos = None
-        super().mouseReleaseEvent(event)
+        self._stream_dirty = False
+        stick = self._near_bottom()
+        self._current_bubble.set_text(self._stream_text)
+        self.chat.relayout()
+        self._current_bubble.update()
+        self._scroll_if(stick)
 
 
 def _ensure_stdio() -> None:
@@ -1126,11 +871,11 @@ def main():
     tray_icon = None
     if QSystemTrayIcon.isSystemTrayAvailable():
         tray_icon = QSystemTrayIcon(mascot_icon, app)
-        tray_icon.setToolTip("Repo Mentor")
+        tray_icon.setToolTip(STR["app_title"])
         tray_menu = QMenu()
-        tray_menu.setStyleSheet(_dark_menu_style())
-        tray_open = tray_menu.addAction("Buka")
-        tray_quit = tray_menu.addAction("Keluar")
+        tray_menu.setStyleSheet(menu_qss())
+        tray_open = tray_menu.addAction(STR["open_panel"])
+        tray_quit = tray_menu.addAction(STR["quit"])
         tray_open.triggered.connect(win.show_panel)
         tray_quit.triggered.connect(app.quit)
         tray_icon.setContextMenu(tray_menu)
@@ -1142,7 +887,8 @@ def main():
         tray_icon.show()
 
     screen = app.primaryScreen().availableGeometry()
-    win.move(screen.right() - win.width() - 20, screen.top() + 50)
+    # dock menempel di tepi kanan layar, di tengah vertikal; panel tumbuh ke kiri
+    win.move(screen.right() + 1 - win.width(), screen.center().y() - win.height() // 2)
     win.show()
 
     # Pastikan Ctrl+C (SIGINT) dan SIGTERM menghentikan aplikasi dengan bersih
