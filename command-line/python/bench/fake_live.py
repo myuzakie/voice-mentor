@@ -1,4 +1,4 @@
-"""Deterministik fake Gemini Live API + PyAudio untuk benchmark offline."""
+"""Deterministic fake Gemini Live API + PyAudio for offline benchmarks."""
 
 import asyncio
 from dataclasses import dataclass, field
@@ -9,7 +9,7 @@ from typing import Any
 
 
 def _make_sine_pcm16(sample_rate: int, duration_ms: int, freq_hz: float = 440.0) -> bytes:
-    """Buat buffer PCM 16-bit mono sintetis."""
+    """Build a synthetic 16-bit mono PCM buffer."""
     n_samples = int(sample_rate * duration_ms / 1000)
     out = bytearray(n_samples * 2)
     amp = 6000
@@ -72,7 +72,7 @@ class FakeResponse:
 
 
 class BenchMetricsTracker:
-    """Mengumpulkan latensi input->audio pertama dan underrun speaker."""
+    """Collect input -> first audio latency and speaker underruns."""
 
     def __init__(self) -> None:
         self.audio_chunks_sent = 0
@@ -108,7 +108,7 @@ class BenchMetricsTracker:
 
         if self._turn_audio_active and self._last_write_end_ts is not None:
             gap = now - self._last_write_end_ts
-            if gap > 0.060:  # > 60ms gap di tengah giliran = underrun
+            if gap > 0.060:  # > 60ms gap in the middle of a turn = underrun
                 self.speaker_underruns += 1
 
         duration = nbytes / (2.0 * sample_rate)
@@ -117,7 +117,7 @@ class BenchMetricsTracker:
 
 
 class FakeLiveSession:
-    """Sesi Gemini Live palsu yang deterministik dan tanpa jaringan."""
+    """Deterministic fake Gemini Live session without network."""
 
     def __init__(
         self,
@@ -172,7 +172,7 @@ class FakeLiveSession:
             self._turn_seq += 1
             self.tracker.mark_turn_started()
 
-            # 1. Kirim satu tool_call read_repo_file (pada giliran ganjil atau tiap giliran)
+            # 1. Send one read_repo_file tool_call (on odd turns or every turn)
             self._tool_done_event.clear()
             yield FakeResponse(
                 tool_call=FakeToolCall(
@@ -187,12 +187,12 @@ class FakeLiveSession:
             )
             await self._tool_done_event.wait()
 
-            # 2. Kirim audio 24kHz berkala + transkripsi
+            # 2. Send periodic 24kHz audio + transcription
             words = [
                 "Oke, ",
-                f"ini jawaban giliran {self._turn_seq} ",
-                f"untuk {prompt}. ",
-                "Struktur service sudah terbaca.",
+                f"this is the answer for turn {self._turn_seq} ",
+                f"to {prompt}. ",
+                "The service structure has been read.",
             ]
             for idx in range(self.chunks_per_turn):
                 if self._closed:

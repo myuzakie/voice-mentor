@@ -1,4 +1,4 @@
-"""Ikon garis (gaya Lucide, grid 24, stroke 1.5) dan mascot vektor orisinal, semuanya inline tanpa aset di disk."""
+"""Line icons (Lucide style, 24 grid, 1.5 stroke) and an original vector mascot, all inline with no asset files."""
 
 from functools import lru_cache
 
@@ -19,7 +19,7 @@ from gui_theme import color
 
 ICON_STROKE = 1.5
 
-# Isi <svg> per ikon (path gaya Lucide, viewBox 0 0 24 24).
+# <svg> content per icon (Lucide-style paths, viewBox 0 0 24 24).
 _ICONS: dict[str, str] = {
     "x": '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
     "plus": '<path d="M5 12h14"/><path d="M12 5v14"/>',
@@ -89,7 +89,7 @@ def _icon_pixmap(name: str, size: int, rgba: int, dpr: float) -> QPixmap:
 
 
 def icon_pixmap(name: str, size: int, col: QColor, dpr: float = 1.0) -> QPixmap:
-    """Pixmap ikon ter-cache per (nama, ukuran, warna, dpr)."""
+    """Icon pixmap cached per (name, size, color, dpr)."""
     return _icon_pixmap(name, size, _qc_key(col), round(dpr, 2))
 
 
@@ -116,7 +116,7 @@ def _body_path(r: QRectF) -> QPainterPath:
 
 
 def draw_mascot(p: QPainter, rect: QRectF, state: str = "idle") -> None:
-    """Gumdrop merah glossy dengan dua mata; ekspresi mengikuti state."""
+    """Glossy red gumdrop with two eyes; the expression follows the state."""
     p.save()
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
     p.setPen(Qt.PenStyle.NoPen)
@@ -125,7 +125,7 @@ def draw_mascot(p: QPainter, rect: QRectF, state: str = "idle") -> None:
     def pt(x: float, y: float) -> QPointF:
         return QPointF(rect.left() + x * w, rect.top() + y * h)
 
-    # alas lembut agar terasa "duduk" di dock
+    # soft base so it looks "seated" on the dock
     ground = QRadialGradient(pt(0.5, 0.95), w * 0.42)
     ground.setColorAt(0.0, QColor(0, 0, 0, 90))
     ground.setColorAt(1.0, QColor(0, 0, 0, 0))
@@ -140,7 +140,7 @@ def draw_mascot(p: QPainter, rect: QRectF, state: str = "idle") -> None:
     p.setBrush(grad)
     p.drawPath(body)
 
-    # cahaya pantul bawah (rim) + gloss atas
+    # bottom rim light + top gloss
     rim = QRadialGradient(pt(0.5, 1.02), w * 0.5)
     rim.setColorAt(0.0, QColor(255, 140, 110, 70))
     rim.setColorAt(1.0, QColor(255, 140, 110, 0))
@@ -191,7 +191,7 @@ def mascot_pixmap(size: int, state: str = "idle", dpr: float = 1.0) -> QPixmap:
 
 
 def build_mascot_icon(size: int = 128) -> QIcon:
-    """QIcon multi-ukuran @2x untuk tray dan ikon jendela."""
+    """Multi-size @2x QIcon for the tray and window icon."""
     icon = QIcon()
     for s in (16, 24, 32, 48, 64, size):
         icon.addPixmap(mascot_pixmap(s, "idle", 2.0))

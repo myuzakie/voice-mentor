@@ -1,4 +1,4 @@
-"""CLI voice mentor: pembungkus tipis di atas session_core (mic aktif sejak awal)."""
+"""CLI voice mentor: a thin wrapper over session_core (mic on from the start)."""
 
 from pathlib import Path
 import sys

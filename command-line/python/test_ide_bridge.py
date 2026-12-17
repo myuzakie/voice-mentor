@@ -56,8 +56,8 @@ class IdeBridgeTests(unittest.TestCase):
 
     def test_callout_clamped_to_seven_words(self) -> None:
         with patch("ide_bridge.send_overlay", return_value=True) as send:
-            res = ide_bridge.show_callout("satu dua tiga empat lima enam tujuh delapan sembilan")
-        self.assertEqual(res["text"], "satu dua tiga empat lima enam tujuh")
+            res = ide_bridge.show_callout("one two three four five six seven eight nine")
+        self.assertEqual(res["text"], "one two three four five six seven")
         self.assertEqual(send.call_args.args[0]["type"], "callout")
 
     def test_overlay_missing_is_not_fatal(self) -> None:

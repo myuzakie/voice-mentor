@@ -1,4 +1,4 @@
-"""Test logika GUI murni (tanpa Qt): chip dari repo, label tool, kurasi perangkat mikrofon."""
+"""Pure GUI logic tests (no Qt): repo chips, tool labels, microphone curation."""
 
 import tempfile
 import unittest
@@ -21,20 +21,20 @@ class SuggestChipsTests(unittest.TestCase):
             chips = gc.suggest_chips(Path(d))
         labels = [c[0] for c in chips]
         self.assertEqual(len(chips), 3)
-        self.assertIn("Jelaskan pom.xml", labels)
-        self.assertIn("Jelaskan Dockerfile", labels)
+        self.assertIn("Explain pom.xml", labels)
+        self.assertIn("Explain Dockerfile", labels)
         self.assertTrue(all(prompt for _, prompt in chips))
 
 
 class ToolActivityTests(unittest.TestCase):
     def test_read_file_short_and_full(self) -> None:
         short, full = gc.tool_activity("read_repo_file({'path': 'services/pay/pom.xml'})")
-        self.assertEqual(short, "Membaca…")
-        self.assertEqual(full, "Membaca pom.xml…")
+        self.assertEqual(short, "Reading…")
+        self.assertEqual(full, "Reading pom.xml…")
 
     def test_unknown_tool_and_garbage_fall_back(self) -> None:
         self.assertEqual(gc.tool_activity("aneh({'x': 1})")[0], STR["detail_tool"])
-        self.assertEqual(gc.tool_activity("bukan panggilan")[0], STR["detail_tool"])
+        self.assertEqual(gc.tool_activity("not a call")[0], STR["detail_tool"])
 
 
 class CurateInputsTests(unittest.TestCase):
@@ -52,10 +52,10 @@ class CurateInputsTests(unittest.TestCase):
         known_out = {"alsa_output.pci-0000_03_00.6.analog-stereo"}
         rows = gc.curate_inputs(self.DEVS, known_in, known_out, active=None, show_all=False)
         idxs = [r[0] for r in rows]
-        self.assertNotIn(1, idxs)  # monitor dari sink yang diketahui
-        self.assertEqual(idxs.count(2) + idxs.count(3), 1)  # default tidak ganda
-        self.assertIn(4, idxs)  # tak dikenali -> tetap tampil, label netral
-        self.assertEqual(dict((r[0], r[1]) for r in rows)[4], "Perangkat 4")
+        self.assertNotIn(1, idxs)  # monitor of a known sink
+        self.assertEqual(idxs.count(2) + idxs.count(3), 1)  # default not duplicated
+        self.assertIn(4, idxs)  # unknown -> still shown, neutral label
+        self.assertEqual(dict((r[0], r[1]) for r in rows)[4], "Device 4")
         self.assertEqual(dict((r[0], r[1]) for r in rows)[0], "Built-in Audio")
         self.assertEqual(dict((r[0], r[1]) for r in rows)[5], "USB Microphone")
 
@@ -68,7 +68,7 @@ class CurateInputsTests(unittest.TestCase):
 
     def test_no_api_data_shows_everything(self) -> None:
         rows = gc.curate_inputs(self.DEVS, {}, set(), active=None, show_all=False)
-        self.assertEqual(len(rows), 5)  # semua kecuali satu duplikat default
+        self.assertEqual(len(rows), 5)  # all except one duplicate default
 
 
 if __name__ == "__main__":

@@ -1,4 +1,6 @@
-"""Test regresi perilaku untuk session_core.py dan tools.py (tanpa PyQt6)."""
+"""Behavior regression tests for session_core.py and tools.py (no PyQt6)."""
+# Test fakes deliberately replace attributes and methods.
+# pyright: reportAttributeAccessIssue=false, reportIncompatibleMethodOverride=false
 
 import array
 import asyncio
@@ -61,7 +63,7 @@ class _MultiDeviceFakePyAudio:
 
 
 class _ScriptedLiveSession:
-    """Sesi palsu yang mengirim daftar FakeResponse tertentu untuk uji regresi."""
+    """Fake session that sends a given list of FakeResponse for regression tests."""
 
     def __init__(self, responses: list[fake_live.FakeResponse]):
         self._responses = responses
@@ -99,7 +101,7 @@ class PcmHelperTests(unittest.TestCase):
         out = array.array("h")
         out.frombytes(session_core._resample_pcm16(src, 48000, 16000))
         self.assertEqual(len(out), 200)
-        ramp = array.array("h", range(0, 3000, 3)).tobytes()  # 1000 sampel naik linear
+        ramp = array.array("h", range(0, 3000, 3)).tobytes()  # 1000 linearly rising samples
         up = array.array("h")
         up.frombytes(session_core._resample_pcm16(ramp, 8000, 16000))
         self.assertEqual((up[0], up[-1]), (0, 2997))
@@ -143,9 +145,9 @@ class ToolCallCapTests(unittest.TestCase):
     def test_cap_per_turn_blocks_extra_calls_but_still_replies(self) -> None:
         cap = session_core.MAX_TOOL_CALLS_PER_TURN
         executed, replies = self._run([self._fc_response(cap + 4)])
-        self.assertEqual(len(executed), cap)  # sisanya tidak dieksekusi
+        self.assertEqual(len(executed), cap)  # the rest are not executed
         flat = [fr for batch in replies for fr in batch]
-        self.assertEqual(len(flat), cap + 4)  # tiap call tetap dibalas agar model tidak menggantung
+        self.assertEqual(len(flat), cap + 4)  # every call still gets a reply so the model does not hang
         errors = [fr for fr in flat if "error" in fr.response["result"]]
         self.assertEqual(len(errors), 4)
 
@@ -157,14 +159,14 @@ class ToolCallCapTests(unittest.TestCase):
         executed, _ = self._run(
             [self._fc_response(cap - 1), self._fc_response(3, 100), turn_done, self._fc_response(2, 200)]
         )
-        self.assertEqual(len(executed), cap + 2)  # giliran 1 dibatasi, giliran 2 mulai dari nol
+        self.assertEqual(len(executed), cap + 2)  # turn 1 capped, turn 2 starts from zero
 
 
 class ReconnectTests(unittest.TestCase):
-    """Sesi putus -> sambung ulang dengan handle resume; gagal sejak awal tidak diulang."""
+    """Dropped session -> reconnect with the resume handle; an initial failure is not retried."""
 
     def _run(self, plans: list[str]):
-        """plans[i]: 'drop' (putus setelah dapat handle), 'fail' (connect gagal), 'stay'."""
+        """plans[i]: 'drop' (drops after getting a handle), 'fail' (connect fails), 'stay'."""
         tracker = fake_live.BenchMetricsTracker()
         handles: list = []
         statuses: list[str] = []
@@ -233,7 +235,7 @@ class ReconnectTests(unittest.TestCase):
     def test_gives_up_after_all_delays(self) -> None:
         handles, statuses, alive = self._run(["drop", "fail"])
         self.assertFalse(alive)
-        self.assertEqual(len(handles), 3)  # awal + 2 jeda
+        self.assertEqual(len(handles), 3)  # initial + 2 delays
         self.assertEqual(statuses[-1], "Disconnected")
 
     def test_initial_failure_is_not_retried(self) -> None:
@@ -303,7 +305,7 @@ class SessionCoreRegressionTests(unittest.TestCase):
                     model_turn=fake_live.FakeModelTurn(
                         parts=[fake_live.FakePart(inline_data=fake_live.FakeInlineData(data=b"\x01\x02" * 500))]
                     ),
-                    output_transcription=fake_live.FakeTranscription(text="Bagian awal"),
+                    output_transcription=fake_live.FakeTranscription(text="First part"),
                 )
             ),
             fake_live.FakeResponse(
@@ -311,7 +313,7 @@ class SessionCoreRegressionTests(unittest.TestCase):
             ),
             fake_live.FakeResponse(
                 server_content=fake_live.FakeServerContent(
-                    output_transcription=fake_live.FakeTranscription(text=" sisa")
+                    output_transcription=fake_live.FakeTranscription(text=" rest")
                 )
             ),
             fake_live.FakeResponse(
@@ -319,7 +321,7 @@ class SessionCoreRegressionTests(unittest.TestCase):
             ),
             fake_live.FakeResponse(
                 server_content=fake_live.FakeServerContent(
-                    output_transcription=fake_live.FakeTranscription(text="Giliran baru")
+                    output_transcription=fake_live.FakeTranscription(text="New turn")
                 )
             ),
             fake_live.FakeResponse(
@@ -348,11 +350,11 @@ class SessionCoreRegressionTests(unittest.TestCase):
 
         asyncio.run(run_recv())
 
-        # Hanya 2 bubble mentor: 1 sebelum turn_complete pertama (tidak pecah saat interrupted), 1 giliran baru
+        # Only 2 mentor bubbles: one before the first turn_complete (not split by interrupted), one new turn
         mentor_bubbles = [b for b in bubbles if b[0] == "mentor"]
         self.assertEqual(len(mentor_bubbles), 2)
-        self.assertEqual(deltas, ["Bagian awal", " …", " sisa", "Giliran baru"])
-        # Queue harus berisi sentinel _SPEAKER_FLUSH (tidak ada audio tersisa sebelum flush)
+        self.assertEqual(deltas, ["First part", " …", " rest", "New turn"])
+        # The queue must hold the _SPEAKER_FLUSH sentinel (no audio left before the flush)
         queued = []
         while not core._speaker_queue.empty():
             queued.append(core._speaker_queue.get_nowait())
@@ -383,7 +385,7 @@ class SessionCoreRegressionTests(unittest.TestCase):
                 ),
                 fake_live.FakeResponse(
                     server_content=fake_live.FakeServerContent(
-                        output_transcription=fake_live.FakeTranscription(text="dunia.")
+                        output_transcription=fake_live.FakeTranscription(text="world.")
                     )
                 ),
                 fake_live.FakeResponse(
@@ -418,7 +420,7 @@ class SessionCoreRegressionTests(unittest.TestCase):
         self.assertEqual(events[0], ("typing", True))
         self.assertEqual(events[1][0:2], ("bubble", "tool"))
         self.assertIn(("bubble", "mentor", ""), events)
-        self.assertEqual([e[1] for e in events if e[0] == "delta"], ["Halo ", "dunia."])
+        self.assertEqual([e[1] for e in events if e[0] == "delta"], ["Halo ", "world."])
         self.assertEqual(events[-1], ("typing", False))
 
     def test_half_duplex_gate_and_tail_blocks_mic(self) -> None:
@@ -435,14 +437,14 @@ class SessionCoreRegressionTests(unittest.TestCase):
 
         async def scenario():
             core._mic_wake_event = asyncio.Event()
-            # Simulasikan speaker aktif + tail 250ms
+            # Simulate an active speaker + 250 ms tail
             core._is_playing_audio = True
             core._half_duplex_hold_until = time.monotonic() + 0.25
             task = asyncio.create_task(core._mic_loop(scripted))
             await asyncio.sleep(0.18)
             self.assertEqual(len(scripted.audio_sent), 0)
 
-            # Matikan speaker dan biarkan tail habis -> audio mulai terkirim
+            # Turn the speaker off and let the tail expire -> audio starts flowing
             core._is_playing_audio = False
             core._half_duplex_hold_until = 0.0
             await asyncio.sleep(0.18)
@@ -480,25 +482,25 @@ class SessionCoreRegressionTests(unittest.TestCase):
                 core._pya = fake_pya
                 self.assertEqual(core._resolve_input_device(), 1)
                 self.assertEqual(core.active_device_name, "USB Headset Mic1")
-                # Hanya device maxInputChannels > 0
+                # Only devices with maxInputChannels > 0
                 self.assertEqual(core.list_input_devices(), [(0, "Built-in Audio Analog"), (1, "USB Headset Mic1")])
 
-                # 2. Switch mic menyimpan berdasarkan NAMA
+                # 2. Switch mic saves by NAME
                 core.switch_input_device(1, "USB Headset Mic1")
                 saved = json.loads(settings_path.read_text(encoding="utf-8"))
                 self.assertEqual(saved["input_device_name"], "USB Headset Mic1")
 
-                # 3. Start berikutnya tanpa --input-device memakai nama tersimpan
+                # 3. The next start without --input-device uses the saved name
                 core2 = session_core.LiveSessionCore(model=session_core.DEFAULT_MODEL, no_noise=True)
                 core2._pya = fake_pya
                 self.assertEqual(core2._resolve_input_device(), 1)
 
-                # 4. Device tidak ditemukan -> error jelas berisi daftar tersedia
+                # 4. Device not found -> clear error listing the available ones
                 errs_missing: list[str] = []
                 core3 = session_core.LiveSessionCore(
                     model=session_core.DEFAULT_MODEL,
                     callbacks=session_core.SessionCallbacks(on_error=errs_missing.append),
-                    input_device_spec="TidakAdaMic",
+                    input_device_spec="NoSuchMic",
                     no_noise=True,
                 )
                 core3._pya = fake_pya
@@ -605,11 +607,11 @@ class SessionCoreRegressionTests(unittest.TestCase):
         core._speaker_thread.start()
 
         try:
-            # Kirim cukup bytes (>= JITTER_BUFFER_BYTES) agar langsung masuk stream.write
+            # Send enough bytes (>= JITTER_BUFFER_BYTES) to go straight to stream.write
             core._speaker_queue.put_nowait(b"\x10\x00" * (session_core.JITTER_BUFFER_BYTES // 2 + 100))
-            self.assertTrue(in_write.wait(2.0), "Speaker tidak masuk stream.write")
+            self.assertTrue(in_write.wait(2.0), "Speaker never reached stream.write")
 
-            # Tambah chunk antrean ekstra saat sedang write, lalu interupsi (drain + _SPEAKER_FLUSH)
+            # Queue extra chunks during the write, then interrupt (drain + _SPEAKER_FLUSH)
             core._speaker_queue.put_nowait(b"\x20\x00" * 500)
             core._speaker_queue.put_nowait(b"\x30\x00" * 500)
             while not core._speaker_queue.empty():
@@ -620,8 +622,8 @@ class SessionCoreRegressionTests(unittest.TestCase):
             core._speaker_queue.put_nowait(session_core._SPEAKER_FLUSH)
             release_write.set()
 
-            self.assertTrue(stream_flushed.wait(2.0), "Stream speaker tidak di-flush saat interupsi")
-            # Chunk kedua & ketiga yang di-drain tidak boleh ikut ditulis
+            self.assertTrue(stream_flushed.wait(2.0), "Speaker stream was not flushed on interrupt")
+            # The drained second and third chunks must not be written
             self.assertEqual(len(writes), 1)
         finally:
             core._stop_event.set()
@@ -681,10 +683,10 @@ class SessionCoreRegressionTests(unittest.TestCase):
             core.start()
             self.assertTrue(ready.wait(5.0))
             core.set_mic_enabled(True)
-            self.assertTrue(opening_entered.wait(2.0), "open() belum dipanggil")
-            # Panggil stop() tepat saat open() sedang berlangsung
+            self.assertTrue(opening_entered.wait(2.0), "open() was not called")
+            # Call stop() exactly while open() is in progress
             core.stop(allow_force_exit=False)
-            time.sleep(0.30)  # tunggu worker thread _open_input_checked selesai menutup stream
+            time.sleep(0.30)  # wait for the _open_input_checked worker thread to finish closing the stream
 
         self.assertFalse(core.used_force_exit)
         self.assertEqual(opened_closed["opened"], opened_closed["closed"])
@@ -747,10 +749,10 @@ class SpeakingAndTranscriptTests(unittest.TestCase):
         queued = []
         while not core._speaker_queue.empty():
             queued.append(core._speaker_queue.get_nowait())
-        self.assertEqual(queued, [session_core._SPEAKER_FLUSH])  # audio antre dibuang
+        self.assertEqual(queued, [session_core._SPEAKER_FLUSH])  # queued audio is dropped
         self._run(core, [chunk()])
-        self.assertTrue(core._speaker_queue.empty())  # audio baru giliran yang sama diabaikan
-        # giliran sudah selesai -> stop tidak membisukan giliran berikutnya
+        self.assertTrue(core._speaker_queue.empty())  # new audio of the same turn is ignored
+        # the turn is over -> stop does not mute the next one
         core2 = session_core.LiveSessionCore(model=session_core.DEFAULT_MODEL, no_noise=True)
         core2.stop_speaking()
         self.assertFalse(core2._drop_turn_audio)
@@ -781,12 +783,12 @@ class StopSpeakingThenMicTests(unittest.TestCase):
                 core._turn_open = True
                 for _ in range(40):
                     core._speaker_queue.put_nowait(b"\x01\x02" * 4800)
-                self.assertTrue(self._wait(lambda: core._is_playing_audio), "speaker tidak mulai")
+                self.assertTrue(self._wait(lambda: core._is_playing_audio), "speaker did not start")
 
                 core.stop_speaking()
                 self.assertTrue(
                     self._wait(lambda: not core._is_playing_audio and core._speaker_queue.empty()),
-                    "speaker tidak berhenti setelah stop_speaking",
+                    "speaker did not stop after stop_speaking",
                 )
 
                 scripted = _ScriptedLiveSession([])
@@ -804,6 +806,6 @@ class StopSpeakingThenMicTests(unittest.TestCase):
                         pass
 
                 asyncio.run(scenario())
-                self.assertGreater(len(scripted.audio_sent), 0, "mic tidak kembali aktif setelah Berhenti")
+                self.assertGreater(len(scripted.audio_sent), 0, "mic did not resume after Stop")
                 core._speaker_queue.put_nowait(session_core._SPEAKER_STOP)
                 speaker.join(timeout=3.0)

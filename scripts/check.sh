@@ -12,7 +12,7 @@ else
   PYTHON="python3"
 fi
 
-echo "[1/4] Lint (jika tersedia) & py_compile..."
+echo "[1/4] Lint (if available) & py_compile..."
 if command -v ruff >/dev/null 2>&1; then
   ruff check command-line/python/tools.py command-line/python/ide_bridge.py command-line/python/overlay.py command-line/python/session_core.py command-line/python/voice_mentor.py command-line/python/floating_voice_mentor.py command-line/python/gui_theme.py command-line/python/gui_strings.py command-line/python/gui_context.py command-line/python/gui_icons.py command-line/python/gui_widgets.py command-line/python/bench/
 fi
@@ -36,10 +36,10 @@ fi
 echo "[2/4] Unit & regression tests..."
 "$PYTHON" -m unittest discover -s command-line/python -p "test_*.py" -v
 
-echo "[3/4] Bench ringkas (1 putaran headless) + cek budget..."
+echo "[3/4] Quick bench (1 headless round) + budget check..."
 "$PYTHON" command-line/python/bench/bench.py \
   --target headless \
   --quick \
   --budget command-line/python/bench/budget.json
 
-echo "[4/4] Semua check lulus."
+echo "[4/4] All checks passed."

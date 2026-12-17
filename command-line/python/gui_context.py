@@ -1,4 +1,4 @@
-"""Logika konteks GUI tanpa Qt: saran chip dari repo aktif, label aktivitas tool, kurasi perangkat mikrofon."""
+"""Qt-free GUI context logic: chip suggestions from the active repo, tool activity labels, microphone curation."""
 
 import ast
 import os
@@ -7,7 +7,7 @@ from pathlib import Path
 
 from gui_strings import STR, TOOL_ACTIVITY, TOOL_ACTIVITY_FULL
 
-# Nama berkas tetap (bukan hasil pindai isi); hanya dicek keberadaannya di root repo.
+# Fixed file names (not a content scan); only their presence in the repo root is checked.
 CONTEXT_FILES = (
     "pom.xml", "build.gradle", "package.json", "pyproject.toml", "requirements.txt",
     "go.mod", "Cargo.toml", "docker-compose.yml", "docker-compose.yaml", "Dockerfile", "README.md",
@@ -15,7 +15,7 @@ CONTEXT_FILES = (
 
 
 def suggest_chips(root: Path, limit: int = 3) -> list[tuple[str, str]]:
-    """(label, prompt): 'Ringkas arsitektur' + hingga dua berkas konteks yang ada di repo; sisanya generik."""
+    """(label, prompt): 'Summarize architecture' + up to two context files present in the repo; the rest is generic."""
     chips = [(STR["chip_arch"], STR["chip_arch_prompt"])]
     for name in CONTEXT_FILES:
         if len(chips) >= limit:
@@ -32,7 +32,7 @@ def suggest_chips(root: Path, limit: int = 3) -> list[tuple[str, str]]:
 
 
 def tool_activity(call_text: str) -> tuple[str, str]:
-    """'read_repo_file({'path': 'a/pom.xml'})' -> ('Membaca…', 'Membaca pom.xml…')."""
+    """'read_repo_file({'path': 'a/pom.xml'})' -> ('Reading…', 'Reading pom.xml…')."""
     m = re.match(r"\s*(\w+)\((.*)\)\s*$", call_text, re.S)
     name = m.group(1) if m else ""
     short = TOOL_ACTIVITY.get(name, STR["detail_tool"])
@@ -44,7 +44,7 @@ def tool_activity(call_text: str) -> tuple[str, str]:
             arg = os.path.basename(str(first))[:40]
         except (ValueError, SyntaxError):
             pass
-    full = TOOL_ACTIVITY_FULL.get(name, short).format(arg=arg or "berkas")
+    full = TOOL_ACTIVITY_FULL.get(name, short).format(arg=arg or "file")
     return short, full
 
 
@@ -62,8 +62,8 @@ def curate_inputs(
     active: int | None,
     show_all: bool,
 ) -> list[tuple[int, str, str]]:
-    """(idx, label, nama_asli). Sembunyikan HANYA perangkat yang terbukti output/monitor lewat data API
-    (id sink dari audioOutputs()); yang tak dikenali tetap tampil dengan label netral. Duplikat default digabung."""
+    """(idx, label, raw_name). Hide ONLY devices proven to be outputs/monitors by API data
+    (sink ids from audioOutputs()); unknown ones stay with a neutral label. Duplicate defaults are merged."""
     out: list[tuple[int, str, str]] = []
     seen_default = False
     for idx, name in devices:

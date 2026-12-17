@@ -13,10 +13,10 @@ Direktori lain (`gemini-live-*`) adalah contoh upstream; jangan diubah oleh peke
 | `ide_bridge.py` | Tool navigasi IDE + klien socket overlay (read/navigate only) | Tidak |
 | `overlay.py` | Proses overlay terpisah (PyQt6), menerima JSON-lines lewat Unix socket | Ya (proses sendiri) |
 | `floating_voice_mentor.py` | GUI. Hanya adapter: `LiveSessionWorker` membungkus core, callback -> sinyal Qt (`MentorBridge`) | Ya |
-| `gui_theme.py` | Design tokens (warna/metrik), string UI Indonesia (`STR`), font, cache bayangan, QSS. Tidak ada hex di luar sini | Ya |
+| `gui_theme.py` | Design tokens (warna/metrik), string UI Inggris (`STR`), font, cache bayangan, QSS. Tidak ada hex di luar sini | Ya |
 | `gui_icons.py` | Ikon garis SVG inline (gaya Lucide, di-cache per nama/ukuran/warna/dpr) + mascot vektor bergaya state | Ya |
 | `gui_widgets.py` | Widget presentasi: `IconButton`, `ChatView`/`ChatBubble`, `InputPill`, `PopoverMenu`, `DockWidget`, `MorphOverlay` | Ya |
-| `gui_strings.py` | `STR`, `STATUS_LABEL`, `TOOL_ACTIVITY(_FULL)`: semua teks UI Indonesia, tanpa Qt (di-re-export `gui_theme`) | Tidak |
+| `gui_strings.py` | `STR`, `STATUS_LABEL`, `TOOL_ACTIVITY(_FULL)`: semua teks UI (Inggris), tanpa Qt (di-re-export `gui_theme`) | Tidak |
 | `gui_context.py` | Logika GUI murni: `suggest_chips`, `tool_activity`, `curate_inputs` (kurasi mikrofon); diuji di `test_gui_context.py` | Tidak |
 | `voice_mentor.py` | Pembungkus tipis: `session_core.main(mic_on=True)`. Tidak boleh punya loop audio sendiri | Tidak |
 | `main.py`, `translate.py` | Contoh upstream, tidak disentuh | Tidak |
@@ -83,7 +83,7 @@ mengimpor GUI.
 
 ### Gaya
 17. Python 3.12+ (butuh `math.sumprod`; dev: 3.14; README contoh upstream masih menyebut 3.11), type hint modern (`X | None`), `from __future__` tidak perlu.
-18. Docstring/komentar kode dalam bahasa Inggris atau Indonesia mengikuti file yang ada; jangan
+18. Teks UI, system prompt, pesan error, docstring, dan komentar kode dalam bahasa Inggris; jangan
     campur dalam satu file. Komentar hanya untuk "mengapa", bukan "apa".
 19. Jalan pintas yang sengaja diambil diberi komentar `shortcut: <batas>, <kapan di-upgrade>`.
 20. Jangan refactor di luar lingkup tugas; jangan menambah dependensi untuk beberapa baris kode.

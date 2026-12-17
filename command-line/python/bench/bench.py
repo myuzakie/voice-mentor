@@ -1,4 +1,4 @@
-"""Offline benchmark runner untuk session_core.py (headless/CLI) dan floating_voice_mentor.py."""
+"""Offline benchmark runner for session_core.py (headless/CLI) and floating_voice_mentor.py."""
 
 import argparse
 import asyncio
@@ -17,12 +17,12 @@ PYTHON_DIR = BENCH_DIR.parent
 CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
 
 
-# Lewati ekor startup (import lazy, koneksi) sebelum mengukur CPU steady.
+# Skip the startup tail (lazy imports, connect) before measuring steady CPU.
 STEADY_SKIP_S = 5.0
 
 
 def _read_proc_metrics(pid: int) -> dict[str, Any] | None:
-    """Baca RSS, HWM, threads, CPU ticks, dan total voluntary_ctxt_switches dari /proc."""
+    """Read RSS, HWM, threads, CPU ticks and total voluntary_ctxt_switches from /proc."""
     status_path = Path(f"/proc/{pid}/status")
     stat_path = Path(f"/proc/{pid}/stat")
     task_dir = Path(f"/proc/{pid}/task")
@@ -80,7 +80,7 @@ def _child_runner(
     mic_seconds: float,
     result_file: str,
 ) -> None:
-    """Jalankan satu skenario di child process dengan FakeGenAIClient & FakePyAudio."""
+    """Run one scenario in a child process with FakeGenAIClient & FakePyAudio."""
     sys.path.insert(0, str(PYTHON_DIR))
     sys.path.insert(0, str(BENCH_DIR))
 
@@ -141,13 +141,13 @@ def _child_runner(
                     worker.set_mic_enabled(True)
                     QTimer.singleShot(int(mic_seconds * 1000), app.quit)
                 elif scenario == "S4_conversation":
-                    # Kirim 5 giliran teks berurutan setelah masing-masing selesai
+                    # Send 5 text turns one after another, each after the previous finishes
                     sent_turns = {"n": 0}
 
                     def send_next():
                         if sent_turns["n"] < 5:
                             sent_turns["n"] += 1
-                            worker.send_text_message(f"Jelaskan struktur repo giliran {sent_turns['n']}")
+                            worker.send_text_message(f"Explain the repo structure, turn {sent_turns['n']}")
 
                     def check_done():
                         if tracker.turns_completed >= 5:
@@ -168,7 +168,7 @@ def _child_runner(
     elif target == "headless":
         import session_core  # noqa: E402
 
-        assert "PyQt6" not in sys.modules, "PyQt6 tidak boleh dimuat di mode headless"
+        assert "PyQt6" not in sys.modules, "PyQt6 must not be loaded in headless mode"
         done_evt = __import__("threading").Event()
 
         def on_status(status: str):
@@ -195,7 +195,7 @@ def _child_runner(
                 done_evt.wait(timeout=mic_seconds)
             elif scenario == "S4_conversation":
                 for turn_idx in range(1, 6):
-                    core.send_text_message(f"Jelaskan struktur repo giliran {turn_idx}")
+                    core.send_text_message(f"Explain the repo structure, turn {turn_idx}")
                     deadline = time.perf_counter() + 10.0
                     while tracker.turns_completed < turn_idx and time.perf_counter() < deadline:
                         time.sleep(0.02)
@@ -219,7 +219,7 @@ def run_single(
     idle_seconds: float,
     mic_seconds: float,
 ) -> dict[str, Any]:
-    """Jalankan satu putaran skenario dalam subprocess terisolasi dan ukur via /proc."""
+    """Run one scenario round in an isolated subprocess and measure through /proc."""
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
         result_file = tf.name
 
@@ -290,7 +290,7 @@ def run_single(
         rc = proc.wait()
         total_wall = max(0.001, time.perf_counter() - t0)
         if rc != 0:
-            raise RuntimeError(f"Child gagal ({target}/{scenario}) rc={rc}")
+            raise RuntimeError(f"Child failed ({target}/{scenario}) rc={rc}")
 
         child_data = json.loads(Path(result_file).read_text(encoding="utf-8"))
         # Average CPU & wakeups across whole run
@@ -338,7 +338,7 @@ def run_single(
 
 
 def measure_importtime(module_name: str, top_n: int = 15) -> list[dict[str, Any]]:
-    """Ukur 15 import terberat menggunakan python -X importtime."""
+    """Measure the 15 heaviest imports with python -X importtime."""
     env = os.environ.copy()
     env["QT_QPA_PLATFORM"] = "offscreen"
     env["PYTHONPATH"] = str(PYTHON_DIR)
@@ -377,7 +377,7 @@ def measure_importtime(module_name: str, top_n: int = 15) -> list[dict[str, Any]
 
 
 def summarize_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Hitung median dan rentang (min-max) untuk setiap metrik."""
+    """Compute the median and range (min-max) of every metric."""
     keys = list(runs[0].keys())
     summary = {}
     for k in keys:
@@ -400,8 +400,8 @@ def main() -> None:
     parser.add_argument("--mic-seconds", type=float, default=60.0)
     parser.add_argument("--result-file", default="")
     parser.add_argument("--json-out", default="")
-    parser.add_argument("--budget", default="", help="Path ke budget.json untuk validasi batas")
-    parser.add_argument("--quick", action="store_true", help="Mode ringkas: 1 putaran, 12s idle, 5s mic")
+    parser.add_argument("--budget", default="", help="Path to budget.json to validate limits")
+    parser.add_argument("--quick", action="store_true", help="Quick mode: 1 round, 12s idle, 5s mic")
     args = parser.parse_args()
 
     if args.child:
@@ -461,7 +461,7 @@ def main() -> None:
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    # Cetak tabel ringkas + JSON
+    # Print the summary table + JSON
     print("\n=== SUMMARY (median [min..max]) ===")
     for tgt, sc_map in report["results"].items():
         print(f"\nTarget: {tgt}")

@@ -22,7 +22,7 @@ class PCMProcessor extends AudioWorkletProcessor {
     };
   }
 
-  process(inputs, outputs, parameters) {
+  process(_inputs, outputs) {
     const output = outputs[0];
     if (output.length === 0) return true;
 

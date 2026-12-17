@@ -1,7 +1,7 @@
-"""Overlay transparan click-through: status orb + callout singkat (PyQt6).
+"""Transparent click-through overlay: status orb + short callouts (PyQt6).
 
-Jalankan terpisah: python overlay.py
-Menerima JSON-lines lewat Unix socket (lihat ide_bridge.OVERLAY_SOCKET):
+Run separately: python overlay.py
+Receives JSON lines over a Unix socket (see ide_bridge.OVERLAY_SOCKET):
   {"type":"status","state":"listening|working|idle"}
   {"type":"callout","text":"...","line":12,"end_line":20}
   {"type":"clear"}
@@ -24,8 +24,8 @@ CALLOUT_TTL_MS = 6000
 FADE_MS = 200
 MAX_CALLOUTS = 3
 CARD_MAX_W = 420
-STATE_COLORS = {"listening": "ok", "working": "warn", "idle": "text_secondary"}  # nama token
-STATE_LABELS = {"listening": "Mendengarkan", "working": "Bekerja", "idle": "Siaga"}
+STATE_COLORS = {"listening": "ok", "working": "warn", "idle": "text_secondary"}  # token names
+STATE_LABELS = {"listening": "Listening", "working": "Working", "idle": "Idle"}
 
 
 class Overlay(QWidget):
@@ -46,7 +46,7 @@ class Overlay(QWidget):
         self._buffers: dict = {}
 
     def _follow_screen(self) -> None:
-        """Ikuti monitor tempat kursor berada (multi-monitor); tanpa timer, hanya saat ada pesan."""
+        """Follow the monitor under the cursor (multi-monitor); no timer, only when a message arrives."""
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         if self.geometry() != screen.geometry():
             self.setGeometry(screen.geometry())
@@ -71,7 +71,8 @@ class Overlay(QWidget):
         self._follow_screen()
         kind = msg.get("type")
         if kind == "status":
-            self.state = msg.get("state") if msg.get("state") in STATE_COLORS else "idle"
+            state = str(msg.get("state"))
+            self.state = state if state in STATE_COLORS else "idle"
         elif kind == "pill":
             self.pill_visible = bool(msg.get("visible", True))
         elif kind == "callout":
@@ -103,7 +104,7 @@ class Overlay(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setFont(ui_font(13))
         fm = QFontMetricsF(p.font())
-        # Pill status di tengah atas (disembunyikan saat panel terbuka); lebar mengikuti teks
+        # Status pill at the top center (hidden while the panel is open); width follows the text
         label = STATE_LABELS[self.state]
         pill_w = 16 + 10 + 8 + fm.horizontalAdvance(label) + 18
         if self.pill_visible:
@@ -116,7 +117,7 @@ class Overlay(QWidget):
             p.drawEllipse(QRectF(pill.left() + 16, pill.center().y() - 5, 10, 10))
             p.setPen(color("text"))
             p.drawText(QRectF(pill.left() + 34, pill.top(), pill_w - 34, pill.height()), Qt.AlignmentFlag.AlignVCenter, label)
-        # Kartu callout di sisi kanan, teks dipotong (elide) bila terlalu panjang
+        # Callout cards on the right; text is elided when too long
         y = 70.0
         for item in self.callouts:
             text = fm.elidedText(item["text"], Qt.TextElideMode.ElideRight, CARD_MAX_W - 32)
@@ -139,7 +140,7 @@ def main() -> int:
     server = QLocalServer()
     QLocalServer.removeServer(ide_bridge.OVERLAY_SOCKET)
     if not server.listen(ide_bridge.OVERLAY_SOCKET):
-        print(f"Gagal listen di {ide_bridge.OVERLAY_SOCKET}", file=sys.stderr)
+        print(f"Failed to listen on {ide_bridge.OVERLAY_SOCKET}", file=sys.stderr)
         return 1
     os.chmod(ide_bridge.OVERLAY_SOCKET, 0o600)
 

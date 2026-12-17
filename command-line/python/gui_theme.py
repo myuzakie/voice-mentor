@@ -1,8 +1,10 @@
-"""Design tokens, string UI (Indonesia), font, dan cache bayangan untuk GUI Voice Mentor.
+"""Design tokens, UI strings, fonts and shadow cache for the Voice Mentor GUI.
 
-Semua warna/ukuran visual hidup di sini; modul GUI lain tidak boleh menulis hex sendiri.
-Warna alpha memakai format Qt "#AARRGGBB".
+All colors and visual sizes live here; other GUI modules must not write their own hex values.
+Alpha colors use the Qt "#AARRGGBB" format.
 """
+
+from typing import Any
 
 from PyQt6.QtCore import QRectF, Qt
 from PyQt6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPixmap
@@ -37,7 +39,7 @@ TOKENS: dict[str, str] = {
     "mascot_gloss": "#66FFFFFF",
 }
 
-METRICS = {
+METRICS: dict[str, Any] = {
     "panel_w": 400,
     "panel_h": 600,
     "panel_radius": 24,
@@ -45,7 +47,7 @@ METRICS = {
     "bubble_pad_x": 16,
     "bubble_pad_y": 12,
     "bubble_max_ratio": 0.85,
-    "shadow": 32,  # margin bayangan; harus >= blur + offset
+    "shadow": 32,  # shadow margin; must be >= blur + offset
     "shadow_blur": 24,
     "shadow_dy": 6,
     "dock_w": 80,
@@ -53,11 +55,11 @@ METRICS = {
     "font_body": 13,
     "font_caption": 11,
     "font_footer": 12,
-    "level_fps_ms": 33,  # batas ~30 fps untuk ring mic berbasis RMS
+    "level_fps_ms": 33,  # ~30 fps cap for the RMS mic ring
     "font_title": 15,
     "anim_morph_ms": 280,
     "anim_bubble_ms": 140,
-    "snap_px": 32,  # jarak maksimum ke tepi layar agar jendela "menempel"
+    "snap_px": 32,  # maximum distance to the screen edge for the window to snap
     "snap_ms": 180,
     "anim_hover_ms": 120,
     "pulse_ms": 1200,
@@ -74,7 +76,7 @@ def color(name: str) -> QColor:
 
 
 def css(name: str) -> str:
-    """Token -> string QSS rgba() (QSS tidak mengerti #AARRGGBB)."""
+    """Token -> QSS rgba() string (QSS does not understand #AARRGGBB)."""
     c = color(name)
     return f"rgba({c.red()},{c.green()},{c.blue()},{c.alpha()})"
 
@@ -116,7 +118,7 @@ _shadow_cache: dict[tuple, QPixmap] = {}
 
 
 def shadow_pixmap(w: int, h: int, radius: int, dpr: float) -> QPixmap:
-    """Bayangan lembut untuk kotak w x h (di dalam margin METRICS['shadow']); digambar sekali lalu di-cache."""
+    """Soft shadow for a w x h box (inside the METRICS['shadow'] margin); drawn once, then cached."""
     key = (w, h, radius, round(dpr, 2))
     pm = _shadow_cache.get(key)
     if pm is not None:
@@ -133,7 +135,7 @@ def shadow_pixmap(w: int, h: int, radius: int, dpr: float) -> QPixmap:
     base = color("shadow")
     steps = blur
     for i in range(steps):
-        spread = blur * (1 - i / steps)  # luar -> dalam
+        spread = blur * (1 - i / steps)  # outside -> in
         c = QColor(base)
         c.setAlphaF(base.alphaF() * (1.0 / steps) * 1.6 * (i / steps + 0.15))
         p.setBrush(c)
@@ -150,7 +152,7 @@ def shadow_pixmap(w: int, h: int, radius: int, dpr: float) -> QPixmap:
 
 
 def build_qss() -> str:
-    """QSS global untuk widget standar yang tersisa (input, scrollbar, tooltip)."""
+    """Global QSS for the remaining standard widgets (input, scrollbar, tooltip)."""
     return f"""
     QLineEdit {{
         background: transparent; border: none; color: {css('text')};
@@ -191,7 +193,7 @@ def build_qss() -> str:
 
 
 def menu_qss() -> str:
-    """QSS untuk QMenu sistem tray (satu-satunya QMenu tersisa; menu lain memakai PopoverMenu)."""
+    """QSS for the system tray QMenu (the only QMenu left; other menus use PopoverMenu)."""
     return f"""
     QMenu {{ background-color: {css('panel')}; color: {css('text')};
              border: 1px solid {css('border_strong')}; border-radius: 10px; padding: 6px; }}

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Benchmark sesi nyata (2 menit) untuk backend headless voice-mentor.
-# Membaca GEMINI_API_KEY dari ~/.config/voice-mentor/env tanpa pernah mencetaknya.
+# Real session benchmark (2 minutes) for the headless voice-mentor backend.
+# Reads GEMINI_API_KEY from ~/.config/voice-mentor/env without ever printing it.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -11,8 +11,8 @@ ENV_FILE="${VOICE_MENTOR_ENV:-$HOME/.config/voice-mentor/env}"
 DURATION="${LIVE_BENCH_SECONDS:-120}"
 
 if [[ ! -f "$ENV_FILE" ]]; then
-  echo "File env tidak ditemukan: $ENV_FILE" >&2
-  echo "Buat file berisi GEMINI_API_KEY=... lalu jalankan ulang skrip ini." >&2
+  echo "Env file not found: $ENV_FILE" >&2
+  echo "Create a file containing GEMINI_API_KEY=... and run this script again." >&2
   exit 1
 fi
 
@@ -22,7 +22,7 @@ source "$ENV_FILE"
 set +a
 
 if [[ -z "${GEMINI_API_KEY:-}" && -z "${GOOGLE_API_KEY:-}" ]]; then
-  echo "GEMINI_API_KEY kosong di $ENV_FILE." >&2
+  echo "GEMINI_API_KEY is empty in $ENV_FILE." >&2
   exit 1
 fi
 
@@ -34,8 +34,8 @@ else
   PYTHON="python3"
 fi
 
-echo "Menjalankan backend headless (session_core.py) selama ${DURATION} detik..."
-echo "Tips: bicaralah seperti biasa untuk menguji audio nyata, echo, dan interupsi."
+echo "Running the headless backend (session_core.py) for ${DURATION} seconds..."
+echo "Tip: talk as usual to test real audio, echo and interruption."
 
 "$PYTHON" "$PYTHON_DIR/session_core.py" --no-noise --mic-on "$@" &
 APP_PID=$!
@@ -102,7 +102,7 @@ while time.perf_counter() < end_t:
     cur = read_proc(pid)
     now = time.perf_counter()
     if cur is None:
-        print("Proses berhenti sebelum durasi selesai.", file=sys.stderr)
+        print("Process stopped before the duration ended.", file=sys.stderr)
         break
     rss, hwm, th, ticks, vol = cur
     rss_samples.append(rss)
@@ -120,8 +120,8 @@ cpu_med = statistics.median(cpu_samples) if cpu_samples else 0.0
 cpu_max = max(cpu_samples) if cpu_samples else 0.0
 rss_med = statistics.median(rss_samples) if rss_samples else 0.0
 
-print("\n=== HASIL BENCHMARK LIVE ===")
-print(f"Durasi        : {elapsed:.1f} s")
+print("\n=== LIVE BENCHMARK RESULT ===")
+print(f"Duration      : {elapsed:.1f} s")
 print(f"RSS Median    : {rss_med:.2f} MB")
 print(f"RSS Peak      : {rss_peak:.2f} MB")
 print(f"CPU Median    : {cpu_med:.2f} %")

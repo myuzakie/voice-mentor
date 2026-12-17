@@ -1,11 +1,12 @@
-"""Widget GUI Voice Mentor: tombol ikon, chat, input pill, dock, popover, dan overlay morph.
+"""Voice Mentor GUI widgets: icon button, chat, input pill, dock, popover and morph overlay.
 
-Hanya presentasi: tidak ada logika sesi/audio. Semua animasi dimulai saat dibutuhkan dan dihentikan
-total setelahnya (tanpa timer saat idle).
+Presentation only: no session/audio logic. Animations start when needed and stop completely
+afterwards (no timers while idle).
 """
 
 import math
 import time
+from typing import Any
 
 from PyQt6.QtCore import (
     QEasingCurve,
@@ -65,7 +66,7 @@ HOVER_MS = METRICS["anim_hover_ms"]
 
 
 def snapshot(widget: QWidget) -> QPixmap:
-    """Render widget ke pixmap transparan (grab() mengisi latar palette, merusak alpha bayangan)."""
+    """Render a widget to a transparent pixmap (grab() fills the palette background and breaks the shadow alpha)."""
     dpr = widget.devicePixelRatioF()
     pm = QPixmap(round(widget.width() * dpr), round(widget.height() * dpr))
     pm.setDevicePixelRatio(dpr)
@@ -75,22 +76,22 @@ def snapshot(widget: QWidget) -> QPixmap:
 
 
 def start_window_drag(widget: QWidget, event) -> bool:
-    """Seret jendela induk lewat compositor; True bila ditangani. Fallback manual dilakukan pemanggil."""
+    """Drag the parent window through the compositor; True if handled. The caller does the manual fallback."""
     handle = widget.window().windowHandle()
     return bool(event.button() == Qt.MouseButton.LeftButton and handle is not None and handle.startSystemMove())
 
 
-# --- Tombol ikon -------------------------------------------------------------
+# --- Icon button -------------------------------------------------------------
 
 
 class IconButton(QAbstractButton):
-    """Tombol ikon vektor dengan state normal/hover/pressed/disabled/fokus keyboard.
+    """Vector icon button with normal/hover/pressed/disabled/keyboard-focus states.
 
-    variant: "ghost" (transparan), "round" (lingkaran surface), "danger", "send" (abu -> accent bila aktif), "mic".
-    Varian "mic" punya mode: "off" | "listening" (ring mengikuti RMS) | "speaking" (tombol berhenti).
+    variant: "ghost" (transparent), "round" (surface circle), "danger", "send" (grey -> accent when active), "mic".
+    The "mic" variant has a mode: "off" | "listening" (ring follows RMS) | "speaking" (stop button).
     """
 
-    def __init__(self, icon: str, size: int = 32, variant: str = "ghost", icon_px: int = 18, parent=None):
+    def __init__(self, icon: str, size: int = 32, variant: str = "ghost", icon_px: int = 18, parent: QWidget | None = None):
         super().__init__(parent)
         self._icon = icon
         self._variant = variant
@@ -99,7 +100,7 @@ class IconButton(QAbstractButton):
         self._hover = 0.0
         self._kbd_focus = False
         self._mode = "off"
-        self._level = 0.0  # 0..1, sudah dihaluskan
+        self._level = 0.0  # 0..1, already smoothed
         self._level_pct = -1
         self._level_t = 0.0
         self._hover_anim = QVariantAnimation(self)
@@ -128,7 +129,7 @@ class IconButton(QAbstractButton):
     def _is_on(self) -> bool:
         return self.isChecked() if self._variant == "mic" else self._active
 
-    # --- mic: mode & level RMS (tanpa timer; hanya animasi 90 ms per pembaruan level) ---
+    # --- mic: mode & RMS level (no timer; only a 90 ms animation per level update) ---
     def set_mic_mode(self, mode: str) -> None:
         if mode != self._mode:
             self._mode = mode
@@ -138,11 +139,11 @@ class IconButton(QAbstractButton):
             self.update()
 
     def nextCheckState(self) -> None:
-        if self._mode != "speaking":  # saat tutor bicara, klik = berhenti, bukan toggle mic
+        if self._mode != "speaking":  # while the tutor speaks, a click means stop, not mic toggle
             super().nextCheckState()
 
     def set_level(self, level: float) -> None:
-        """Ring mengikuti RMS aktual; dibatasi ~30 fps dan hanya saat persen terlihat berubah."""
+        """The ring follows the real RMS; capped at ~30 fps and only when the visible percent changes."""
         if self._mode != "listening":
             return
         pct = int(max(0.0, min(1.0, level)) * 100)
@@ -152,7 +153,7 @@ class IconButton(QAbstractButton):
         self._level_pct, self._level_t = pct, now
         self._level_anim.stop()
         self._level_anim.setStartValue(self._level)
-        self._level_anim.setEndValue(min(1.0, (pct / 100.0) ** 0.5))  # akar: ucapan normal terlihat jelas
+        self._level_anim.setEndValue(min(1.0, (pct / 100.0) ** 0.5))  # square root: normal speech is clearly visible
         self._level_anim.start()
 
     def _set_level_now(self, v: float) -> None:
@@ -275,7 +276,7 @@ class IconButton(QAbstractButton):
             fg = color("text_placeholder")
 
         if bg.alpha() > 0:
-            p.setPen(QPen(border, 1.0) if border else Qt.PenStyle.NoPen)
+            p.setPen(QPen(border, 1.0) if border else QPen(Qt.PenStyle.NoPen))
             p.setBrush(bg)
             p.drawEllipse(core.adjusted(0.5, 0.5, -0.5, -0.5))
         if self._kbd_focus:
@@ -294,12 +295,12 @@ class IconButton(QAbstractButton):
 
 
 class MascotView(QWidget):
-    """Mascot statis dengan state; opsional klik/seret (dipakai di dock)."""
+    """Static mascot with states; optional click/drag (used in the dock)."""
 
-    clicked = pyqtSignal()
+    clicked = pyqtSignal()  # pyright: ignore[reportCallIssue]
 
-    def __init__(self, size: int = 36, interactive: bool = False, parent=None):
-        super().__init__(parent)
+    def __init__(self, size: int = 36, interactive: bool = False, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self._state = "idle"
         self._interactive = interactive
         self._press_global: QPoint | None = None
@@ -347,13 +348,13 @@ class MascotView(QWidget):
 
 
 class StatusIndicator(QWidget):
-    """Subjudul status: dot + teks + chevron. Bisa diklik (membuka pengaturan koneksi)."""
+    """Status subtitle: dot + text + chevron. Clickable (opens connection settings)."""
 
-    clicked = pyqtSignal()
-    MAX_W = 184  # agar tidak menabrak tombol header; sisanya dipotong (ElideRight)
+    clicked = pyqtSignal()  # pyright: ignore[reportCallIssue]
+    MAX_W = 184  # so it does not hit the header buttons; the rest is elided (ElideRight)
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self._status = "Connecting..."
         self._detail = ""
         self._kbd_focus = False
@@ -371,7 +372,7 @@ class StatusIndicator(QWidget):
         return f"{base} · {self._detail}" if self._detail and self._status == "Connected" else base
 
     def set_detail(self, detail: str) -> None:
-        """Status terpadu di header: 'Terhubung · Mendengarkan' dst."""
+        """Unified header status: 'Connected · Listening' and so on."""
         if detail != self._detail:
             self._detail = detail
             self._refit()
@@ -380,7 +381,7 @@ class StatusIndicator(QWidget):
     def _refit(self) -> None:
         fm = QFontMetricsF(ui_font(METRICS["font_caption"]))
         self.setFixedWidth(min(self.MAX_W, math.ceil(14 + fm.horizontalAdvance(self._label()) + 6 + 12 + 2) + 2))
-        self.setToolTip(f"{self._label()}\n{STR['tip_status']}")  # label penuh bila terpotong
+        self.setToolTip(f"{self._label()}\n{STR['tip_status']}")  # full label when elided
 
     def set_status(self, status: str) -> None:
         self._status = status
@@ -461,11 +462,11 @@ class StatusIndicator(QWidget):
 
 # --- Chat --------------------------------------------------------------------------
 
-GUTTER = 8  # ruang atas tiap item untuk animasi naik 8px
+GUTTER = 8  # space above each item for the 8px rise animation
 
 
-def _enter_animation(item: QWidget) -> None:
-    """Fade + naik 8px selama 180 ms; berhenti sendiri."""
+def _enter_animation(item: Any) -> None:
+    """Fade + 8px rise over 180 ms; stops by itself."""
     anim = QVariantAnimation(item)
     anim.setDuration(METRICS["anim_bubble_ms"])
     anim.setStartValue(0.0)
@@ -482,12 +483,12 @@ def _enter_animation(item: QWidget) -> None:
 
 
 class ChatBubble(QWidget):
-    """Bubble teks: markdown + code block monospace untuk mentor, teks polos untuk user."""
+    """Text bubble: markdown + monospace code blocks for the mentor, plain text for the user."""
 
-    size_changed = pyqtSignal()
+    size_changed = pyqtSignal()  # pyright: ignore[reportCallIssue]
 
-    def __init__(self, role: str, text: str, parent=None):
-        super().__init__(parent)
+    def __init__(self, role: str, text: str, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self.role = role
         self._enter = 1.0
         self._text = ""
@@ -521,7 +522,7 @@ class ChatBubble(QWidget):
         ]
 
     def _style_blocks(self) -> list[tuple[int, int]]:
-        """Line-height 1.5, wrap code block, indent; kembalikan grup blok kode berurutan (index, index)."""
+        """Line height 1.5, wrap code blocks, indent; return the code block groups in order (index, index)."""
         groups: list[tuple[int, int]] = []
         mono = mono_font(METRICS["font_body"] - 1)
         fence = QTextFormat.Property.BlockCodeFence
@@ -557,7 +558,7 @@ class ChatBubble(QWidget):
             idx += 1
         if last_code == idx - 1 and last_code >= 0:
             groups.append((run_start, last_code))
-        # margin bawah untuk blok kode terakhir tiap grup
+        # bottom margin for the last code block of each group
         for _, end in groups:
             b = self._doc.findBlockByNumber(end)
             cur.setPosition(b.position())
@@ -579,7 +580,7 @@ class ChatBubble(QWidget):
         return size
 
     def _code_rects(self) -> list[QRectF]:
-        """Kotak tiap code block dalam koordinat widget."""
+        """Box of each code block in widget coordinates."""
         pady = METRICS["bubble_pad_y"]
         layout = self._doc.documentLayout()
         rects = []
@@ -612,7 +613,7 @@ class ChatBubble(QWidget):
                 QGuiApplication.clipboard().setText(self._code_texts[i])
                 self._copied = i
                 self.update()
-                QTimer.singleShot(1200, self._reset_copied)  # satu kali, bukan timer berulang
+                QTimer.singleShot(1200, self._reset_copied)  # one shot, not a repeating timer
         super().mouseReleaseEvent(event)
 
     def _reset_copied(self) -> None:
@@ -650,20 +651,21 @@ class ChatBubble(QWidget):
         self._doc.documentLayout().draw(p, ctx)
 
     def contextMenuEvent(self, event) -> None:
-        self.window().show_context_menu(
+        window: Any = self.window()
+        window.show_context_menu(
             [("item", "copy", STR["copy"], lambda: QGuiApplication.clipboard().setText(self._text), None, True)],
             event.globalPos(),
         )
 
 
 class ToolChip(QWidget):
-    """Chip tool kecil monospace yang bisa dibuka/ditutup."""
+    """Small monospace tool chip that can be expanded/collapsed."""
 
-    size_changed = pyqtSignal()
+    size_changed = pyqtSignal()  # pyright: ignore[reportCallIssue]
     role = "tool"
 
-    def __init__(self, text: str, parent=None):
-        super().__init__(parent)
+    def __init__(self, text: str, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self._enter = 1.0
         self._expanded = False
         first = text.splitlines()[0] if text else "tool"
@@ -723,12 +725,12 @@ class ToolChip(QWidget):
 
 
 class TypingDots(QWidget):
-    """Tiga titik 'sedang berpikir'; animasi hanya berjalan saat terlihat."""
+    """Three "thinking" dots; animates only while visible."""
 
     role = "typing"
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self._t0 = time.monotonic()
         self._timer = QTimer(self)
         self._timer.setInterval(33)
@@ -767,16 +769,16 @@ class TypingDots(QWidget):
 
 
 class ChatView(QWidget):
-    """Daftar item chat dengan layout manual (lebar maks 85%, user kanan, asisten kiri)."""
+    """Chat item list with manual layout (max width 85%, user right, assistant left)."""
 
-    content_changed = pyqtSignal()
+    content_changed = pyqtSignal()  # pyright: ignore[reportCallIssue]
 
     SIDE = 4
-    GAP = 4  # + GUTTER 8 = jarak terlihat 12
+    GAP = 4  # + GUTTER 8 = 12 visible spacing
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._items: list[QWidget] = []
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
+        self._items: list[Any] = []
         self._laying = False
         self.typing = TypingDots(self)
 
@@ -787,7 +789,7 @@ class ChatView(QWidget):
         item.setParent(self)
         self._items.append(item)
         if hasattr(item, "size_changed"):
-            item.size_changed.connect(self.relayout)
+            getattr(item, "size_changed").connect(self.relayout)
         item.show()
         self.relayout()
         if animate:
@@ -796,7 +798,7 @@ class ChatView(QWidget):
     def remove_item(self, item: QWidget) -> None:
         if item in self._items:
             self._items.remove(item)
-            item.hide()  # deleteLater baru berjalan di iterasi berikutnya; jangan tampil sisa
+            item.hide()  # deleteLater runs on the next iteration; do not show leftovers
             item.deleteLater()
             self.relayout()
 
@@ -840,12 +842,12 @@ class ChatView(QWidget):
 
 
 class InputPill(QWidget):
-    """Input berbentuk pill; tombol kirim muncul hanya saat ada teks; border accent tipis & redup saat fokus."""
+    """Pill-shaped input; the send button appears only with text; thin dim accent border on focus."""
 
-    submitted = pyqtSignal(str)
+    submitted = pyqtSignal(str)  # pyright: ignore[reportCallIssue]
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self._focused = False
         self.setFixedHeight(52)
         self.edit = QLineEdit()
@@ -854,7 +856,7 @@ class InputPill(QWidget):
         pal.setColor(QPalette.ColorRole.PlaceholderText, color("text_placeholder"))
         self.edit.setPalette(pal)
         self.edit.setFont(ui_font(METRICS["font_body"]))
-        self.edit.installEventFilter(self)
+        self.edit.installEventFilter(self)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self.send_btn = IconButton("arrow-up", size=36, variant="send", icon_px=18)
         self.send_btn.setToolTip(STR["tip_send"])
         self.send_btn.setVisible(False)
@@ -891,13 +893,13 @@ class InputPill(QWidget):
 
 
 class ChipRow(QWidget):
-    """Chip aksi cepat di empty state; klik = kirim prompt."""
+    """Quick action chips in the empty state; click = send the prompt."""
 
     role = "chips"
-    chosen = pyqtSignal(str)
+    chosen = pyqtSignal(str)  # pyright: ignore[reportCallIssue]
 
-    def __init__(self, chips: list[tuple[str, str]], parent=None):
-        super().__init__(parent)
+    def __init__(self, chips: list[tuple[str, str]], parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self._chips = chips
         self._rects: list[QRectF] = []
         self._hover = -1
@@ -953,10 +955,10 @@ class ChipRow(QWidget):
 
 
 class ActivityChip(QWidget):
-    """Chip aktivitas tool ('Membaca pom.xml…') di atas input; disembunyikan oleh pemanggil saat tool selesai."""
+    """Tool activity chip ('Reading pom.xml…') above the input; hidden by the caller when the tool finishes."""
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self._text = ""
         self.setFixedHeight(26)
 
@@ -984,10 +986,10 @@ class ActivityChip(QWidget):
 
 
 class RepoBadge(QWidget):
-    """Badge repo aktif (ikon folder + nama, ElideMiddle bila panjang)."""
+    """Active repo badge (folder icon + name, ElideMiddle when long)."""
 
-    def __init__(self, name: str, path: str, parent=None):
-        super().__init__(parent)
+    def __init__(self, name: str, path: str, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self._name = name
         fm = QFontMetricsF(ui_font(METRICS["font_caption"]))
         self.setFixedSize(min(240, int(14 + 6 + fm.horizontalAdvance(name) + 4)), 20)
@@ -1005,14 +1007,14 @@ class RepoBadge(QWidget):
 
 # --- Popover ----------------------------------------------------------------------
 
-# entri: ("caption", teks) | ("section", teks) | ("sep",) | ("item", icon|None, label, callback, checked|None, enabled)
+# entry: ("caption", text) | ("section", text) | ("sep",) | ("item", icon|None, label, callback, checked|None, enabled)
 
 
 class _PopRow(QWidget):
-    def __init__(self, icon, label, callback, checked, enabled, tip=None, parent=None):
-        super().__init__(parent)
+    def __init__(self, icon, label, callback, checked, enabled, tip=None, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self._icon, self._cb, self._checked, self._enabled = icon, callback, checked, enabled
-        avail = PopoverMenu.WIDTH - 12 - (28 if icon else 12) - 36  # margin popover + indent + ruang centang
+        avail = PopoverMenu.WIDTH - 12 - (28 if icon else 12) - 36  # margin popover + indent + room for the check mark
         self._label = QFontMetricsF(ui_font(METRICS["font_body"])).elidedText(label, Qt.TextElideMode.ElideMiddle, avail)
         if tip or self._label != label:
             self.setToolTip(tip or label)
@@ -1036,7 +1038,7 @@ class _PopRow(QWidget):
             pop = self.window()
             pop.close()
             if self._cb:
-                QTimer.singleShot(0, self._cb)  # setelah popup tertutup agar fokus/menu berikutnya benar
+                QTimer.singleShot(0, self._cb)  # after the popup closes so focus / the next menu behave
         super().mouseReleaseEvent(event)
 
     def paintEvent(self, _event) -> None:
@@ -1060,8 +1062,8 @@ class _PopRow(QWidget):
 
 
 class _PopText(QWidget):
-    def __init__(self, text: str, section: bool, parent=None):
-        super().__init__(parent)
+    def __init__(self, text: str, section: bool, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self._text, self._section = text, section
         self.setFixedHeight(26 if section else 40)
 
@@ -1074,8 +1076,8 @@ class _PopText(QWidget):
 
 
 class _PopSep(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self.setFixedHeight(9)
 
     def paintEvent(self, _event) -> None:
@@ -1084,12 +1086,12 @@ class _PopSep(QWidget):
 
 
 class PopoverMenu(QWidget):
-    """Popover gelap bergaya referensi; menggantikan QMenu default."""
+    """Dark popover in the reference style; replaces the default QMenu."""
 
     WIDTH = 248
 
-    def __init__(self, entries: list[tuple], parent=None):
-        super().__init__(parent)
+    def __init__(self, entries: list[tuple], parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self.setWindowFlags(
             Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
         )
@@ -1118,7 +1120,7 @@ class PopoverMenu(QWidget):
         self._fade.valueChanged.connect(lambda v: self.setWindowOpacity(float(v)))
 
     def popup_at(self, anchor: QRectF | None, side: str, global_pos: QPoint | None = None) -> None:
-        """anchor = rect global. side: "left" (di kiri anchor, rata tengah), "below" (rata kanan), atau posisi bebas."""
+        """anchor = global rect. side: "left" (left of anchor, centered), "below" (right aligned), or free position."""
         self.adjustSize()
         w, h = self.width(), self.height()
         if global_pos is not None:
@@ -1140,7 +1142,7 @@ class PopoverMenu(QWidget):
 
     def closeEvent(self, event) -> None:
         par = self.parentWidget()
-        if par is not None:  # fokus kembali ke jendela (netral), bukan ke tombol terakhir
+        if par is not None:  # focus returns to the window (neutral), not the last button
             par.setFocus(Qt.FocusReason.PopupFocusReason)
         super().closeEvent(event)
 
@@ -1157,10 +1159,10 @@ class PopoverMenu(QWidget):
 
 
 class PanelFrame(QWidget):
-    """Panel gelap rounded + bayangan ter-cache. Seluruh isi diletakkan di `content` (margin = bayangan)."""
+    """Rounded dark panel + cached shadow. All content goes in `content` (margin = shadow)."""
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         s = METRICS["shadow"]
         self.setFixedSize(METRICS["panel_w"] + 2 * s, METRICS["panel_h"] + 2 * s)
         self.content = QWidget(self)
@@ -1179,7 +1181,7 @@ class PanelFrame(QWidget):
 
 
 def dock_path(rect: QRectF, radius: float, attached: bool) -> QPainterPath:
-    """Siluet dock: menempel tepi (sudut kanan siku mengikuti tepi layar) atau melayang (semua sudut membulat)."""
+    """Dock silhouette: attached (square right corners follow the screen edge) or floating (all corners rounded)."""
     path = QPainterPath()
     path.addRoundedRect(rect, radius, radius)
     if attached:
@@ -1190,17 +1192,17 @@ def dock_path(rect: QRectF, radius: float, attached: bool) -> QPainterPath:
 
 
 class DockWidget(QWidget):
-    """Dock di tepi kanan: mascot + tombol '+'. Saat panel terbuka menyusut menjadi handle tipis (~6 px)."""
+    """Dock on the right edge: mascot + '+' button. Shrinks to a thin handle (~6 px) while the panel is open."""
 
-    toggled = pyqtSignal()
-    plus_clicked = pyqtSignal()
+    toggled = pyqtSignal()  # pyright: ignore[reportCallIssue]
+    plus_clicked = pyqtSignal()  # pyright: ignore[reportCallIssue]
 
     BODY_H = 150
     HANDLE_W = 6
     HANDLE_H = 64
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self.setFixedSize(METRICS["dock_w"], self.BODY_H)
         self._compact = 0.0
         self._attached = True
@@ -1241,11 +1243,11 @@ class DockWidget(QWidget):
             self.update()
 
     def handle_rect(self) -> QRect:
-        """Area klik handle (diperlebar agar mudah dibidik)."""
+        """Handle click area (widened so it is easy to hit)."""
         return QRect(self.width() - self.HANDLE_W - 10, (self.height() - self.HANDLE_H) // 2 - 8, self.HANDLE_W + 10, self.HANDLE_H + 16)
 
     def transition(self, compact: bool) -> QParallelAnimationGroup:
-        """Grup paralel: bentuk dock menyusut/mengembang + isi memudar (efek opasitas hanya selama animasi)."""
+        """Parallel group: dock shape shrinks/grows + content fades (opacity effect only during the animation)."""
         group = QParallelAnimationGroup(self)
         shape = QPropertyAnimation(self, b"compact", group)
         shape.setDuration(METRICS["anim_morph_ms"])
@@ -1297,10 +1299,10 @@ class DockWidget(QWidget):
 
 
 class MorphOverlay(QWidget):
-    """Menggambar snapshot panel (scale + fade dari titik mascot) selama animasi buka/tutup."""
+    """Paint the panel snapshot (scale + fade from the mascot) during open/close animations."""
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._pm: QPixmap | None = None
         self._pos = QPoint()

@@ -1,4 +1,4 @@
-"""Navigasi IDE (read & navigate only) + klien overlay visual (tanpa PyQt6)."""
+"""IDE navigation (read & navigate only) + visual overlay client (no PyQt6)."""
 
 import json
 import os
@@ -18,7 +18,7 @@ OVERLAY_SOCKET = os.environ.get(
 
 
 def send_overlay(message: dict, sock_path: str | None = None) -> bool:
-    """Kirim satu pesan JSON ke overlay. Best-effort: False jika overlay tidak berjalan."""
+    """Send one JSON message to the overlay. Best-effort: False if the overlay is not running."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(0.3)
@@ -42,55 +42,55 @@ def _ide_command() -> list[str]:
 
 
 def _validated_file(file_path: str) -> Path | dict:
-    import tools  # lazy: hindari circular import dengan tools.py
+    import tools  # lazy: avoid a circular import with tools.py
 
     try:
         target = tools._resolve_repo_path(file_path, repo_root=tools.REPO_ROOT)
     except ValueError as exc:
-        return {"error": f"Akses ditolak: {exc}"}
+        return {"error": f"Access denied: {exc}"}
     if tools._is_blocked_path(target, repo_root=tools.REPO_ROOT):
-        return {"error": "Akses ditolak: file sensitif atau direktori dikecualikan."}
+        return {"error": "Access denied: sensitive file or excluded directory."}
     if not target.is_file():
-        return {"error": f"File tidak ditemukan: {file_path}"}
+        return {"error": f"File not found: {file_path}"}
     return target
 
 
 def open_in_ide(file_path: str, line: int = 1) -> dict:
-    """Buka file repo di IDE (OpenIDE/IntelliJ) pada baris tertentu. Hanya navigasi."""
+    """Open a repo file in the IDE (OpenIDE/IntelliJ) at a given line. Navigation only."""
     target = _validated_file(file_path)
     if isinstance(target, dict):
         return target
     line = max(1, int(line))
     cmd = [*_ide_command(), "--line", str(line), str(target)]
     try:
-        # DEVNULL, bukan pipe: IDE yang di-fork akan mewarisi pipe dan menahan run() sampai timeout.
+        # DEVNULL, not a pipe: a forked IDE would inherit the pipe and hold run() until the timeout.
         subprocess.run(
             cmd, check=True, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
     except FileNotFoundError:
-        return {"error": f"Perintah IDE tidak ditemukan: {cmd[0]} (set OPENIDE_CMD)."}
+        return {"error": f"IDE command not found: {cmd[0]} (set OPENIDE_CMD)."}
     except (subprocess.SubprocessError, OSError) as exc:
-        return {"error": f"Gagal membuka IDE: {exc}"}
+        return {"error": f"Failed to open the IDE: {exc}"}
     return {"opened": target.name, "path": file_path, "line": line}
 
 
 def show_callout(text: str, line: int | None = None) -> dict:
-    """Tampilkan label singkat (maks 7 kata) di overlay layar; memudar otomatis."""
+    """Show a short label (max 7 words) on the screen overlay; it fades out automatically."""
     label = clamp_label(text)
     if not label:
-        return {"error": "Teks callout kosong."}
+        return {"error": "Callout text is empty."}
     shown = send_overlay({"type": "callout", "text": label, "line": line})
     return {"shown": shown, "text": label}
 
 
 def highlight_lines(file_path: str, start_line: int, end_line: int, label: str = "") -> dict:
-    """Lompat ke start_line di IDE dan tampilkan callout rentang baris di overlay."""
+    """Jump to start_line in the IDE and show a line-range callout on the overlay."""
     start_line = max(1, int(start_line))
     end_line = max(start_line, int(end_line))
     res = open_in_ide(file_path, start_line)
     if "error" in res:
         return res
-    text = clamp_label(label) or "Perhatikan bagian ini"
+    text = clamp_label(label) or "Look at this part"
     send_overlay(
         {"type": "callout", "text": text, "line": start_line, "end_line": end_line}
     )
@@ -98,23 +98,23 @@ def highlight_lines(file_path: str, start_line: int, end_line: int, label: str =
 
 
 def clear_overlay() -> dict:
-    """Hapus semua callout dari overlay."""
+    """Remove all callouts from the overlay."""
     return {"cleared": send_overlay({"type": "clear"})}
 
 
 def ensure_overlay() -> subprocess.Popen | None:
-    """Jalankan overlay.py di background bila socket belum aktif. Kembalikan proses (atau None)."""
+    """Run overlay.py in the background if the socket is not active yet. Returns the process (or None)."""
     if send_overlay({"type": "status", "state": "idle"}):
         return None
     script = Path(__file__).with_name("overlay.py")
     try:
         proc = subprocess.Popen([sys.executable, str(script)])
     except OSError as exc:
-        print(f"Overlay tidak bisa dijalankan: {exc}", file=sys.stderr)
+        print(f"Could not start the overlay: {exc}", file=sys.stderr)
         return None
     for _ in range(20):
         if proc.poll() is not None:
-            print("Overlay berhenti saat startup (PyQt6 terpasang?). Lanjut tanpa overlay.",
+            print("Overlay exited during startup (is PyQt6 installed?). Continuing without it.",
                   file=sys.stderr)
             return None
         if send_overlay({"type": "status", "state": "listening"}):

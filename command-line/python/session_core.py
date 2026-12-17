@@ -1,4 +1,4 @@
-"""Core Gemini Live session backend (headless, tanpa import PyQt6)."""
+"""Core Gemini Live session backend (headless, no PyQt6 import)."""
 
 import argparse
 import array
@@ -32,10 +32,10 @@ RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE = 1024
 
 HALF_DUPLEX_TAIL_MS = 600
-# Jeda antar percobaan sambung ulang; habis = menyerah. Sesi yang bertahan RECONNECT_STABLE_S mereset hitungan.
+# Delay between reconnect attempts; give up when exhausted. A session lasting RECONNECT_STABLE_S resets the count.
 RECONNECT_DELAYS = (1, 2, 4, 8, 16)
 RECONNECT_STABLE_S = 30.0
-# Hard cap anti retry-storm: tool call yang dieksekusi per giliran (reset di turn_complete/interrupted).
+# Hard cap against retry storms: tool calls executed per turn (reset on turn_complete/interrupted).
 MAX_TOOL_CALLS_PER_TURN = 6
 BARGE_IN_GATE_ENABLED = True
 BARGE_IN_LEVEL_THRESHOLD = 0.08
@@ -72,7 +72,7 @@ def _save_settings(updates: dict) -> None:
 
 
 def _resample_pcm16(data: bytes, src_rate: int, dst_rate: int) -> bytes:
-    """Resample buffer PCM 16-bit mono dari src_rate ke dst_rate dengan interpolasi linear."""
+    """Resample a 16-bit mono PCM buffer from src_rate to dst_rate with linear interpolation."""
     if src_rate == dst_rate or src_rate <= 0 or dst_rate <= 0 or len(data) < 2:
         return data
     samples = array.array("h")
@@ -81,9 +81,9 @@ def _resample_pcm16(data: bytes, src_rate: int, dst_rate: int) -> bytes:
     if n_in < 2:
         return data
     n_out = max(1, int(round(n_in * dst_rate / src_rate)))
-    if src_rate % dst_rate == 0:  # 48k/32k -> 16k: ambil tiap sampel ke-k, tanpa loop Python
+    if src_rate % dst_rate == 0:  # 48k/32k -> 16k: take every k-th sample, no Python loop
         return samples[:: src_rate // dst_rate][:n_out].tobytes()
-    # shortcut: loop per sampel untuk rasio pecahan (44.1k); vektorkan bila terlihat di bench.
+    # shortcut: per-sample loop for fractional ratios (44.1k); vectorize if it shows up in the bench.
     ratio = (n_in - 1) / max(1, n_out - 1)
     last = n_in - 1
     out = array.array("h")
@@ -92,13 +92,13 @@ def _resample_pcm16(data: bytes, src_rate: int, dst_rate: int) -> bytes:
         pos = i * ratio
         idx = int(pos)
         a = samples[idx]
-        # Interpolasi dua sampel int16 tidak pernah keluar rentang, jadi tanpa clamp.
+        # Interpolating two int16 samples never leaves the range, so no clamp.
         append(round(a + (samples[idx + 1] - a) * (pos - idx)) if idx < last else a)
     return out.tobytes()
 
 
 def _compute_pcm16_level(data: bytes) -> float:
-    """Hitung level RMS ternormalisasi (0.0 - 1.0) dari buffer PCM 16-bit signed."""
+    """Compute the normalized RMS level (0.0 - 1.0) of a signed 16-bit PCM buffer."""
     if len(data) < 2:
         return 0.0
     samples = memoryview(data[: len(data) - (len(data) % 2)]).cast("h")
@@ -117,12 +117,12 @@ class SessionCallbacks:
     on_mic_state: Callable[[bool], None] | None = None
     on_mic_level: Callable[[float, float], None] | None = None
     on_typing: Callable[[bool], None] | None = None
-    on_input_transcript: Callable[[str, bool], None] | None = None  # (teks, interim)
+    on_input_transcript: Callable[[str, bool], None] | None = None  # (text, interim)
     on_speaking: Callable[[bool], None] | None = None
 
 
 class LiveSessionCore:
-    """Menjalankan sesi Gemini Live API di background asyncio loop tanpa PyQt6."""
+    """Run a Gemini Live API session on a background asyncio loop without PyQt6."""
 
     def __init__(
         self,
@@ -145,8 +145,8 @@ class LiveSessionCore:
         self._stop_event = threading.Event()
         self._mic_enabled = False
         self._playing = False
-        self._drop_turn_audio = False  # stop_speaking(): buang sisa audio giliran ini
-        self._turn_open = False  # ada giliran model yang belum turn_complete
+        self._drop_turn_audio = False  # stop_speaking(): drop the rest of this turn's audio
+        self._turn_open = False  # a model turn has not reached turn_complete yet
         self._half_duplex_hold_until = 0.0
         self._mic_peak = 0.0
         self._requested_device_index: int | None = None
@@ -179,7 +179,7 @@ class LiveSessionCore:
 
     @_is_playing_audio.setter
     def _is_playing_audio(self, value: bool) -> None:
-        if value != self._playing:  # emit hanya saat berubah; setter dipanggil per chunk di thread speaker
+        if value != self._playing:  # emit only on change; the setter runs for every chunk in the speaker thread
             self._playing = value
             self._emit("on_speaking", value)
 
@@ -200,7 +200,7 @@ class LiveSessionCore:
             pass
 
     def _flush_speaker_queue(self) -> None:
-        """Buang audio antre lalu minta thread speaker mengosongkan stream (STOP tetap dipertahankan)."""
+        """Drop queued audio and ask the speaker thread to flush its stream (STOP is preserved)."""
         while not self._speaker_queue.empty():
             try:
                 item = self._speaker_queue.get_nowait()
@@ -212,9 +212,9 @@ class LiveSessionCore:
         self._speaker_queue.put_nowait(_SPEAKER_FLUSH)
 
     def stop_speaking(self) -> None:
-        """Potong suara tutor sekarang. shortcut: server tetap menyelesaikan giliran; sisa audio dibuang
-        sampai turn_complete/interrupted. Upgrade bila Live API menyediakan pembatalan generasi dari klien."""
-        self._drop_turn_audio = self._turn_open  # giliran sudah selesai -> jangan bisukan giliran berikutnya
+        """Cut the tutor's voice now. shortcut: the server still finishes the turn; the remaining audio is dropped
+        until turn_complete/interrupted. Upgrade when the Live API lets the client cancel generation."""
+        self._drop_turn_audio = self._turn_open  # the turn is already over -> do not mute the next one
         self._flush_speaker_queue()
 
     def set_half_duplex(self, enabled: bool) -> None:
@@ -258,7 +258,7 @@ class LiveSessionCore:
             return stream.read(CHUNK_SIZE, exception_on_overflow=False)
 
     def _terminate_pya(self):
-        # Terminate saat speaker masih menulis ke stream = segfault PortAudio; lebih baik bocor.
+        # Terminating while the speaker is still writing to the stream = PortAudio segfault; leaking is better.
         if self._speaker_thread is not None and self._speaker_thread.is_alive():
             return
         if self._pya is not None:
@@ -284,7 +284,7 @@ class LiveSessionCore:
         self._notify_mic_loop()
 
     def list_input_devices(self) -> list[tuple[int, str]]:
-        """Kembalikan daftar (index, name) untuk semua device input (maxInputChannels > 0)."""
+        """Return the list of (index, name) for all input devices (maxInputChannels > 0)."""
         pya = self._pya
         temp_pya = None
         if pya is None:
@@ -310,7 +310,7 @@ class LiveSessionCore:
         assert self._pya is not None
         devices = self.list_input_devices()
         if not devices:
-            self._emit("on_error", "Tidak ada device input mikrofon yang terdeteksi.")
+            self._emit("on_error", "No microphone input device detected.")
             return None
 
         if self._requested_device_index is not None:
@@ -343,7 +343,7 @@ class LiveSessionCore:
             avail = "\n".join(f"  [{i}] {n}" for i, n in devices)
             self._emit(
                 "on_error",
-                f"Device input '{spec}' tidak ditemukan.\nDevice input tersedia:\n{avail}",
+                f"Input device '{spec}' not found.\nAvailable input devices:\n{avail}",
             )
             return None
 
@@ -384,7 +384,7 @@ class LiveSessionCore:
         if not self._loop or not self._session:
             self._emit(
                 "on_error",
-                "Belum terhubung ke sesi Gemini Live. Klik Reconnect terlebih dahulu.",
+                "Not connected to a Gemini Live session. Click Reconnect first.",
             )
             return
         self._reset_mentor_bubble = True
@@ -415,7 +415,7 @@ class LiveSessionCore:
             self._emit(
                 "on_bubble",
                 "tool",
-                f"Koneksi/sesi error:\n{traceback.format_exc().strip()}",
+                f"Connection/session error:\n{traceback.format_exc().strip()}",
             )
         finally:
             self._terminate_pya()
@@ -430,11 +430,11 @@ class LiveSessionCore:
         if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
             self._emit(
                 "on_error",
-                "GEMINI_API_KEY belum diatur. Tambahkan GEMINI_API_KEY di ~/.config/voice-mentor/env lalu klik Reconnect.",
+                "GEMINI_API_KEY is not set. Add GEMINI_API_KEY to ~/.config/voice-mentor/env, then click Reconnect.",
             )
             return
 
-        from google import genai  # lazy: ~270 ms, tidak dibutuhkan untuk menampilkan GUI
+        from google import genai  # lazy: ~270 ms, not needed to show the GUI
 
         client = genai.Client(http_options={"api_version": "v1beta"})
         config = tools.build_config()
@@ -454,11 +454,11 @@ class LiveSessionCore:
             except Exception as exc:
                 connected_at = self._connected_at
                 ever_connected = ever_connected or connected_at is not None
-                # Gagal sejak awal (key/model salah) tidak diulang.
+                # A failure from the very start (wrong key/model) is not retried.
                 if not ever_connected or self._stop_event.is_set():
                     raise
                 if connected_at is None:
-                    self._resume_handle = None  # handle ditolak server -> sesi baru
+                    self._resume_handle = None  # handle rejected by the server -> new session
                 elif time.monotonic() - connected_at >= RECONNECT_STABLE_S:
                     attempt = 0
                 if attempt >= len(RECONNECT_DELAYS):
@@ -470,7 +470,7 @@ class LiveSessionCore:
                 self._emit("on_typing", False)
                 self._emit(
                     "on_error",
-                    f"Koneksi terputus ({type(exc).__name__}). Menyambung ulang dalam {delay} dtk...",
+                    f"Connection lost ({type(exc).__name__}). Reconnecting in {delay} s...",
                 )
                 await asyncio.sleep(delay)
 
@@ -500,7 +500,7 @@ class LiveSessionCore:
             finally:
                 for t in tasks:
                     t.cancel()
-                # Tunggu loop lama benar-benar selesai sebelum sesi berikutnya dibuka.
+                # Wait for the old loops to really finish before the next session opens.
                 await asyncio.gather(*tasks, return_exceptions=True)
                 self._session = None
                 self._speaker_queue.put_nowait(_SPEAKER_STOP)
@@ -512,7 +512,7 @@ class LiveSessionCore:
         assert self._pya is not None
         assert self._mic_wake_event is not None
 
-        # Validasi resolusi device sejak start agar error --input-device langsung tampil
+        # Resolve the device at startup so --input-device errors show immediately
         self._resolve_input_device()
 
         while not self._stop_event.is_set():
@@ -534,6 +534,7 @@ class LiveSessionCore:
             t_open = time.perf_counter()
 
             def _open_input_checked(rate_val: int):
+                assert self._pya is not None
                 with tools.suppress_audio_stderr(self.no_noise):
                     st = self._pya.open(
                         format=FORMAT,
@@ -561,7 +562,7 @@ class LiveSessionCore:
                     dev_info = self._pya.get_device_info_by_index(dev_idx)
                     stream_rate = max(
                         8000,
-                        int(round(dev_info.get("defaultSampleRate", SEND_SAMPLE_RATE))),
+                        int(round(float(dev_info.get("defaultSampleRate", SEND_SAMPLE_RATE)))),
                     )
                     stream = await asyncio.to_thread(_open_input_checked, stream_rate)
             except Exception as exc:
@@ -569,7 +570,7 @@ class LiveSessionCore:
                     break
                 self._emit(
                     "on_error",
-                    f"Gagal membuka stream mikrofon ({self.active_device_name or dev_idx}): {exc}",
+                    f"Failed to open the microphone stream ({self.active_device_name or dev_idx}): {exc}",
                 )
                 self._mic_wake_event.clear()
                 if not self._stop_event.is_set():
@@ -617,7 +618,7 @@ class LiveSessionCore:
                         audio={"data": send_data, "mime_type": "audio/pcm"}
                     )
             finally:
-                with self._mic_stream_lock:  # tunggu read yang sedang berjalan selesai
+                with self._mic_stream_lock:  # wait for the in-flight read to finish
                     try:
                         stream.stop_stream()
                         stream.close()
@@ -657,18 +658,18 @@ class LiveSessionCore:
                         fn = tools.TOOL_MAP.get(fc.name)
                         if tool_calls_in_turn >= MAX_TOOL_CALLS_PER_TURN:
                             res = {
-                                "error": f"Batas {MAX_TOOL_CALLS_PER_TURN} tool call per giliran tercapai. "
-                                "Jawab dengan informasi yang sudah ada."
+                                "error": f"Limit of {MAX_TOOL_CALLS_PER_TURN} tool calls per turn reached. "
+                                "Answer with the information you already have."
                             }
                         elif fn is None:
                             tool_calls_in_turn += 1
-                            res = {"error": f"Tool '{fc.name}' tidak dikenal."}
+                            res = {"error": f"Unknown tool '{fc.name}'."}
                         else:
                             tool_calls_in_turn += 1
                             try:
                                 res = await asyncio.to_thread(fn, **args)
                             except Exception as exc:
-                                res = {"error": f"Gagal menjalankan {fc.name}: {exc}"}
+                                res = {"error": f"Failed to run {fc.name}: {exc}"}
                         fn_responses.append(
                             types.FunctionResponse(
                                 id=fc.id,
@@ -748,7 +749,7 @@ class LiveSessionCore:
         try:
             while not self._stop_event.is_set():
                 if not primed and not pre_roll:
-                    # Pure blocking saat idle: 0 polling, bangun lewat sentinel atau audio
+                    # Pure blocking while idle: zero polling, woken by a sentinel or audio
                     item = self._speaker_queue.get()
                 elif pre_roll and not primed:
                     rem = max(
@@ -871,9 +872,9 @@ class LiveSessionCore:
 
 
 def shutdown(core: "LiveSessionCore", overlay_proc) -> None:
-    """Urutan teardown: abaikan sinyal -> stop core (stream ditutup lalu pa.terminate) -> overlay."""
+    """Teardown order: ignore signals -> stop core (streams closed, then pa.terminate) -> overlay."""
     for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, signal.SIG_IGN)  # Ctrl+C berulang tidak boleh memotong cleanup
+        signal.signal(sig, signal.SIG_IGN)  # a repeated Ctrl+C must not interrupt cleanup
     try:
         core.stop()
     finally:
@@ -881,14 +882,14 @@ def shutdown(core: "LiveSessionCore", overlay_proc) -> None:
 
 
 def main(argv: list[str] | None = None, mic_on: bool = False) -> int:
-    """Entrypoint CLI tanpa PyQt6. mic_on=True membuat mikrofon aktif sejak awal."""
-    parser = argparse.ArgumentParser(description="Voice Mentor (CLI, tanpa PyQt6)")
+    """CLI entrypoint without PyQt6. mic_on=True starts with the microphone enabled."""
+    parser = argparse.ArgumentParser(description="Voice Mentor (CLI, no PyQt6)")
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL)
     parser.add_argument("--input-device", type=str, default=None)
     parser.add_argument("--half-duplex", action="store_true")
     parser.add_argument("--no-noise", action="store_true")
     parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--mic-on", action="store_true", default=mic_on, help="Aktifkan mikrofon sejak awal")
+    parser.add_argument("--mic-on", action="store_true", default=mic_on, help="Enable the microphone from the start")
     tools.add_repo_arg(parser)
     args = parser.parse_args(argv)
     tools.apply_repo_arg(parser, args.repo)
@@ -898,7 +899,7 @@ def main(argv: list[str] | None = None, mic_on: bool = False) -> int:
     signal.signal(signal.SIGTERM, lambda *_a: stop_evt.set())
 
     saved_hd = bool(_load_settings().get("half_duplex", False))
-    hearing = False  # baris [USER] sedang ditulis
+    hearing = False  # a [USER] line is being written
 
     def on_input_transcript(text: str, interim: bool) -> None:
         nonlocal hearing
@@ -942,7 +943,7 @@ def main(argv: list[str] | None = None, mic_on: bool = False) -> int:
     finally:
         shutdown(core, overlay_proc)
     print("\nConnection closed.")
-    # Sesi mati sendiri (bukan Ctrl+C/SIGTERM) = kegagalan: exit 1 agar skrip/pengguna tahu.
+    # The session died by itself (not Ctrl+C/SIGTERM) = failure: exit 1 so scripts/users know.
     return 0 if stop_evt.is_set() else 1
 
 

@@ -1,4 +1,6 @@
 import os
+# Test fakes deliberately replace attributes and methods.
+# pyright: reportAttributeAccessIssue=false, reportIncompatibleMethodOverride=false
 import signal
 import subprocess
 import threading
@@ -62,7 +64,7 @@ class RepoSecurityTests(unittest.TestCase):
         (self.repo / "target").mkdir()
         (self.repo / "target" / "app.jar").write_text("JAR", encoding="utf-8")
 
-        # Outside file + symlinks (file dan direktori keluar repo)
+        # Outside file + symlinks (file and directory leaving the repo)
         (self.outside / "secret.txt").write_text("TOP_SECRET", encoding="utf-8")
         (self.outside / "nested").mkdir()
         (self.outside / "nested" / "leak.txt").write_text("LEAK", encoding="utf-8")
@@ -106,11 +108,11 @@ class RepoSecurityTests(unittest.TestCase):
         self.assertIn("error", list_res)
 
     def test_blocks_symlink_directory_outside_repo(self) -> None:
-        # Tidak diikuti saat listing root
+        # Not followed when listing the root
         listed = tools.list_repo_files()
         self.assertEqual(listed["files"], ["src/Main.java"])
 
-        # Ditolak jika diakses langsung atau lewat subpath
+        # Rejected when accessed directly or through a subpath
         with self.assertRaises(ValueError):
             tools._resolve_repo_path("link_outside_dir")
         with self.assertRaises(ValueError):
@@ -229,7 +231,7 @@ class SearchCodeTests(RepoSecurityTests):
         (self.repo / "src" / "huge.txt").write_text(
             "needle" + "A" * tools.SEARCH_MAX_FILE_BYTES, encoding="utf-8"
         )
-        self.assertEqual(tools.search_code("needle")["count"], 0)  # biner (NUL) & >512KB dilewati
+        self.assertEqual(tools.search_code("needle")["count"], 0)  # binary (NUL) & >512KB are skipped
         self.assertIn("error", tools.search_code("   "))
 
     def test_registered_as_tool(self) -> None:
@@ -296,7 +298,7 @@ class CliShutdownOrderTests(unittest.TestCase):
                 events.append("core.start")
                 seen["root"] = tools.REPO_ROOT
                 if sigint:
-                    handlers[signal.SIGINT](signal.SIGINT, None)  # simulasi Ctrl+C
+                    handlers[signal.SIGINT](signal.SIGINT, None)  # simulate Ctrl+C
 
             def is_alive(self):
                 return alive
@@ -332,10 +334,10 @@ class CliShutdownOrderTests(unittest.TestCase):
         )
 
     def test_main_exits_when_core_thread_dies_without_signal(self) -> None:
-        # Tanpa Ctrl+C: sesi mati sendiri (WebSocket putus/API key kosong/init audio gagal).
+        # Without Ctrl+C: the session died by itself (WebSocket dropped / no API key / audio init failed).
         rc, events, _ = self._run_main([], sigint=False, alive=False)
         self.assertEqual(rc, 1)
-        self.assertEqual(events[-2:], ["core.stop", "overlay.down:proc"])  # tetap cleanup
+        self.assertEqual(events[-2:], ["core.stop", "overlay.down:proc"])  # still cleans up
 
     def test_main_does_not_exit_while_core_alive_until_signal(self) -> None:
         rc, _, _ = self._run_main([], sigint=True, alive=True)
@@ -354,7 +356,7 @@ class CliShutdownOrderTests(unittest.TestCase):
         core._speaker_thread = threading.Thread(target=release.wait, daemon=True)
         core._speaker_thread.start()
         core._terminate_pya()
-        self.assertEqual(terminated, [])  # speaker masih menulis: terminate = segfault
+        self.assertEqual(terminated, [])  # the speaker is still writing: terminate = segfault
         release.set()
         core._speaker_thread.join()
         core._terminate_pya()
@@ -383,7 +385,7 @@ class CliShutdownOrderTests(unittest.TestCase):
         c = threading.Thread(target=closer)
         c.start()
         time.sleep(0.05)
-        self.assertEqual(order, [])  # close menunggu read selesai
+        self.assertEqual(order, [])  # close waits for read to finish
         finish_read.set()
         t.join(); c.join()
         self.assertEqual(order, ["read.done", "close"])

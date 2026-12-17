@@ -36,7 +36,7 @@ from PyQt6.QtWidgets import (
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ide_bridge  # noqa: E402
 import session_core  # noqa: E402
-from gui_icons import build_mascot_icon  # noqa: E402,F401  (re-export untuk tray/icon)
+from gui_icons import build_mascot_icon  # (re-exported for tray/icon)
 from gui_context import curate_inputs, suggest_chips, tool_activity  # noqa: E402
 from gui_theme import METRICS, STR, build_qss, css, menu_qss, ui_font  # noqa: E402
 from gui_widgets import (  # noqa: E402
@@ -79,24 +79,24 @@ _save_settings = session_core._save_settings
 _resample_pcm16 = session_core._resample_pcm16
 _compute_pcm16_level = session_core._compute_pcm16_level
 
-STREAM_FLUSH_MS = 50  # throttle render markdown saat streaming
+STREAM_FLUSH_MS = 50  # throttle markdown rendering while streaming
 NEAR_BOTTOM_PX = 48
 
 
 class MentorBridge(QObject):
-    status_changed = pyqtSignal(str)
-    error_occurred = pyqtSignal(str)
-    append_bubble = pyqtSignal(str, str)  # role: "user" | "mentor" | "tool", text
-    stream_mentor_delta = pyqtSignal(str)
-    mic_state_changed = pyqtSignal(bool)
-    mic_level_changed = pyqtSignal(float, float)  # level, peak
-    typing_changed = pyqtSignal(bool)
-    input_transcript = pyqtSignal(str, bool)  # teks, interim
-    speaking_changed = pyqtSignal(bool)
+    status_changed = pyqtSignal(str)  # pyright: ignore[reportCallIssue]
+    error_occurred = pyqtSignal(str)  # pyright: ignore[reportCallIssue]
+    append_bubble = pyqtSignal(str, str)  # pyright: ignore[reportCallIssue]  # role: "user" | "mentor" | "tool", text
+    stream_mentor_delta = pyqtSignal(str)  # pyright: ignore[reportCallIssue]
+    mic_state_changed = pyqtSignal(bool)  # pyright: ignore[reportCallIssue]
+    mic_level_changed = pyqtSignal(float, float)  # pyright: ignore[reportCallIssue]  # level, peak
+    typing_changed = pyqtSignal(bool)  # pyright: ignore[reportCallIssue]
+    input_transcript = pyqtSignal(str, bool)  # pyright: ignore[reportCallIssue]  # text, interim
+    speaking_changed = pyqtSignal(bool)  # pyright: ignore[reportCallIssue]
 
 
 class LiveSessionWorker(session_core.LiveSessionCore):
-    """Adapter Qt untuk LiveSessionCore (menghubungkan callback ke MentorBridge)."""
+    """Qt adapter for LiveSessionCore (connects callbacks to MentorBridge)."""
 
     def __init__(
         self,
@@ -130,10 +130,10 @@ class LiveSessionWorker(session_core.LiveSessionCore):
 
 
 class HeaderBar(QWidget):
-    """Header panel; satu-satunya area seret jendela."""
+    """Panel header; the only draggable area of the window."""
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)  # pyright: ignore[reportArgumentType]  (PyQt6 stub says Self)
         self._drag_offset: QPoint | None = None
 
     def mousePressEvent(self, event) -> None:
@@ -155,7 +155,7 @@ class HeaderBar(QWidget):
 
 
 class FloatingMentorWindow(QWidget):
-    """Jendela frameless: panel chat (kiri) + dock (tepi kanan). Ukuran jendela hanya berubah di ujung animasi."""
+    """Frameless window: chat panel (left) + dock (right edge). Window size only changes at the ends of an animation."""
 
     def __init__(self, worker: LiveSessionWorker, bridge: MentorBridge):
         super().__init__()
@@ -169,7 +169,7 @@ class FloatingMentorWindow(QWidget):
         self._error_text = ""
         self._typing = False
         self._speaking = False
-        self._activity = ""  # label singkat tool yang sedang berjalan (header)
+        self._activity = ""  # short label of the running tool (header)
         self._chips: ChipRow | None = None
         self._snapping = False
         self._tr_final = ""
@@ -201,7 +201,7 @@ class FloatingMentorWindow(QWidget):
         self._notify_overlay_pill(False)
         self._show_empty_state()
 
-    # --- konstruksi ---------------------------------------------------------
+    # --- construction ---------------------------------------------------------
 
     def _init_flags(self) -> None:
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
@@ -269,15 +269,15 @@ class FloatingMentorWindow(QWidget):
         self.error_bar.setVisible(False)
         root.addWidget(self.error_bar)
 
-        self.scroll = QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.viewport().setAutoFillBackground(False)
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll_area.viewport().setAutoFillBackground(False)
         self.chat = ChatView()
-        self.scroll.setWidget(self.chat)
-        self.chat.setAutoFillBackground(False)  # QScrollArea.setWidget mengaktifkannya
-        root.addWidget(self.scroll, stretch=1)
+        self.scroll_area.setWidget(self.chat)
+        self.chat.setAutoFillBackground(False)  # QScrollArea.setWidget turns it on
+        root.addWidget(self.scroll_area, stretch=1)
 
         self.activity_chip = ActivityChip()
         self.activity_chip.setVisible(False)
@@ -328,7 +328,7 @@ class FloatingMentorWindow(QWidget):
         self.dock.toggled.connect(self._toggle_drawer)
         self.dock.plus_clicked.connect(self._open_dock_menu)
 
-    # --- geometri & morph ---------------------------------------------------
+    # --- geometry & morph ---------------------------------------------------
 
     def _target_size(self, expanded: bool) -> tuple[int, int]:
         if expanded:
@@ -337,7 +337,7 @@ class FloatingMentorWindow(QWidget):
         return self.dock.width(), self.dock.height()
 
     def _apply_mode(self, expanded: bool) -> None:
-        """Ganti ukuran jendela dengan menjaga tepi kanan dan titik tengah vertikal (dock tidak bergeser)."""
+        """Resize the window keeping the right edge and vertical center fixed (the dock does not move)."""
         g = self.geometry()
         right, cy = g.x() + g.width(), g.y() + g.height() // 2
         w, h = self._target_size(expanded)
@@ -356,16 +356,16 @@ class FloatingMentorWindow(QWidget):
 
     def _mascot_origin(self) -> QPointF:
         m = self.dock.mascot
-        return QPointF(m.mapTo(self, QPoint(m.width() // 2, m.height() // 2)))
+        return QPointF(m.mapTo(self, QPoint(m.width() // 2, m.height() // 2)))  # pyright: ignore[reportArgumentType, reportCallIssue]  (PyQt6 stub says Self)
 
     def _apply_mask(self) -> None:
-        """Saat panel terbuka, hanya panel + handle yang menerima mouse; sisa area dock tembus ke bawah."""
+        """While the panel is open only the panel + handle take the mouse; the rest of the dock clicks through."""
         handle = self.dock.handle_rect()
         handle.translate(self.dock.pos())
         self.setMask(QRegion(self.panel.geometry()).united(QRegion(handle)))
 
     def _start_transition(self, forward: bool, on_done) -> None:
-        """Morph panel (scale+fade) dan bentuk dock berjalan paralel; grup dibuang otomatis setelah selesai."""
+        """Panel morph (scale+fade) and dock shape run in parallel; the group is deleted when done."""
         if self._transition is not None:
             self._transition.stop()
         morph = QVariantAnimation(self)
@@ -419,7 +419,7 @@ class FloatingMentorWindow(QWidget):
 
         self._start_transition(False, _done)
 
-    # --- tepi layar: dock menempel (sudut siku) / melayang (membulat) + magnetic snap ---
+    # --- screen edge: attached dock (square corners) / floating (rounded) + magnetic snap ---
 
     def _screen_geometry(self):
         return (QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()).availableGeometry()
@@ -434,11 +434,11 @@ class FloatingMentorWindow(QWidget):
         super().moveEvent(event)
         self._update_attached()
         if self.isVisible() and not self._busy and not self._snapping:
-            self._snap_timer.start()  # debounce: baru snap setelah drag berhenti
+            self._snap_timer.start()  # debounce: snap only after dragging stops
 
     def _snap_to_edge(self) -> None:
-        """Tarik ke tepi kanan bila dilepas dalam jarak snap. Lewati selagi tombol mouse masih ditekan
-        (drag WM xcb belum selesai) agar tidak berebut posisi dengan window manager."""
+        """Pull to the right edge when released within snap distance. Skip while a mouse button is still down
+        (the xcb WM drag is not finished) to avoid fighting the window manager over the position."""
         if QGuiApplication.mouseButtons() != Qt.MouseButton.NoButton:
             self._snap_timer.start()
             return
@@ -499,7 +499,7 @@ class FloatingMentorWindow(QWidget):
         PopoverMenu(entries, self).popup_at(None, "free", global_pos)
 
     def _curate_inputs(self, devices: list[tuple[int, str]]) -> tuple[list[tuple[int, str, str]], bool]:
-        """Data API Qt (QMediaDevices) -> gui_context.curate_inputs; QtMultimedia di-import lazy hanya saat menu dibuka."""
+        """Qt API data (QMediaDevices) -> gui_context.curate_inputs; QtMultimedia is imported lazily when the menu opens."""
         known_in: dict[str, str] = {}
         known_out: set[str] = set()
         try:
@@ -562,7 +562,7 @@ class FloatingMentorWindow(QWidget):
         self.worker.set_half_duplex(enabled)
         self._update_meta_label()
 
-    # --- state terpadu (header + mascot + tombol mic) -----------------------
+    # --- unified state (header + mascot + mic button) -----------------------
 
     def _conv_state(self) -> str:
         """Idle | listening | thinking | tool | speaking | error."""
@@ -646,7 +646,7 @@ class FloatingMentorWindow(QWidget):
 
     def _on_mic_clicked(self) -> None:
         if self._speaking:
-            self.worker.stop_speaking()  # saat tutor bicara, tombol mic = Berhenti
+            self.worker.stop_speaking()  # while the tutor speaks, the mic button means Stop
         else:
             self.worker.set_mic_enabled(self.mic_btn.isChecked())
 
@@ -661,7 +661,7 @@ class FloatingMentorWindow(QWidget):
         self.meta_lbl.setText(f"{self.worker.model} · {STR['mode_half'] if half else STR['mode_full']}")
         self.meta_lbl.setToolTip(STR["mode_half_desc"] if half else STR["mode_full_desc"])
 
-    # --- transkrip suara pengguna -------------------------------------------
+    # --- user voice transcript -------------------------------------------
 
     def _on_input_transcript(self, text: str, interim: bool) -> None:
         if interim:
@@ -674,7 +674,7 @@ class FloatingMentorWindow(QWidget):
         self.transcript.setVisible(bool(live))
 
     def _commit_transcript(self) -> None:
-        """Ubah transkrip hidup menjadi bubble user final (dipanggil saat tutor mulai merespons)."""
+        """Turn the live transcript into a final user bubble (called when the tutor starts responding)."""
         text = (self._tr_final + self._tr_interim).strip()
         self._tr_final = self._tr_interim = ""
         self.transcript.setVisible(False)
@@ -682,13 +682,13 @@ class FloatingMentorWindow(QWidget):
             self.add_bubble("user", text)
 
     def _notify_overlay_pill(self, visible: bool) -> None:
-        """Kapsul status overlay disembunyikan saat panel terbuka (status sudah ada di header). Best-effort."""
+        """Hide the overlay status pill while the panel is open (the header already shows it). Best-effort."""
         ide_bridge.send_overlay({"type": "pill", "visible": visible})
 
     # --- chat ---------------------------------------------------------------
 
     def _near_bottom(self) -> bool:
-        bar = self.scroll.verticalScrollBar()
+        bar = self.scroll_area.verticalScrollBar()
         return bar.maximum() - bar.value() <= NEAR_BOTTOM_PX
 
     def _scroll_if(self, stick: bool) -> None:
@@ -696,7 +696,7 @@ class FloatingMentorWindow(QWidget):
             QTimer.singleShot(0, self._scroll_to_bottom)
 
     def _scroll_to_bottom(self) -> None:
-        bar = self.scroll.verticalScrollBar()
+        bar = self.scroll_area.verticalScrollBar()
         bar.setValue(bar.maximum())
 
     def _show_empty_state(self) -> None:
@@ -729,7 +729,7 @@ class FloatingMentorWindow(QWidget):
             self._commit_transcript()
         else:
             self._drop_chips()
-        if role == "mentor" and not text:  # core membuka giliran dengan teks kosong; bubble dibuat saat delta pertama
+        if role == "mentor" and not text:  # the core opens a turn with empty text; the bubble is created on the first delta
             self._current_bubble = None
             return
         stick = self._near_bottom()
@@ -772,7 +772,7 @@ class FloatingMentorWindow(QWidget):
 
 
 def _ensure_stdio() -> None:
-    """Pastikan stdout/stderr aman saat dijalankan dari launcher tanpa terminal/TTY."""
+    """Make stdout/stderr safe when launched without a terminal/TTY."""
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
@@ -780,7 +780,7 @@ def _ensure_stdio() -> None:
 
 
 def _notify_existing_instance(server_name: str) -> bool:
-    """Jika instance sudah berjalan, kirim sinyal tampilkan panel dan kembalikan True."""
+    """If an instance is already running, send it a show-panel signal and return True."""
     sock = QLocalSocket()
     sock.connectToServer(server_name)
     if sock.waitForConnected(200):
@@ -801,22 +801,22 @@ def main():
         "--input-device",
         type=str,
         default=None,
-        help="Indeks atau potongan nama device mikrofon (case-insensitive, mis. 'Mic1')",
+        help="Microphone device index or part of its name (case-insensitive, e.g. 'Mic1')",
     )
     parser.add_argument(
         "--half-duplex",
         action="store_true",
-        help="Bisukan pengiriman audio mic saat speaker sedang memutar untuk mencegah echo",
+        help="Mute mic upload while the speaker is playing, to prevent echo",
     )
     parser.add_argument(
         "--no-noise",
         action="store_true",
-        help="Tekan pesan stderr ALSA/JACK saat mengakses perangkat audio",
+        help="Silence ALSA/JACK stderr messages when accessing audio devices",
     )
     parser.add_argument(
         "--debug",
         action="store_true",
-        help="Catat event interrupted, turn_complete, dan ukuran antrean output ke ~/.cache/voice-mentor.log",
+        help="Log interrupted, turn_complete and output queue size to ~/.cache/voice-mentor.log",
     )
     session_core.tools.add_repo_arg(parser)
     args = parser.parse_args()
@@ -887,11 +887,11 @@ def main():
         tray_icon.show()
 
     screen = app.primaryScreen().availableGeometry()
-    # dock menempel di tepi kanan layar, di tengah vertikal; panel tumbuh ke kiri
+    # the dock sits on the right screen edge, vertically centered; the panel grows to the left
     win.move(screen.right() + 1 - win.width(), screen.center().y() - win.height() // 2)
     win.show()
 
-    # Pastikan Ctrl+C (SIGINT) dan SIGTERM menghentikan aplikasi dengan bersih
+    # Make sure Ctrl+C (SIGINT) and SIGTERM stop the application cleanly
     for _sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(_sig, lambda *_args: QTimer.singleShot(0, app.quit))
     sig_wakeup_timer = QTimer(app)
@@ -901,7 +901,7 @@ def main():
 
     def _cleanup():
         for _sig in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(_sig, signal.SIG_IGN)  # Ctrl+C berulang tidak memotong cleanup
+            signal.signal(_sig, signal.SIG_IGN)  # a repeated Ctrl+C does not interrupt cleanup
         if tray_icon is not None:
             tray_icon.hide()
         ipc_server.close()

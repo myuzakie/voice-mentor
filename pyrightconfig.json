@@ -1,0 +1,8 @@
+{
+  "typeCheckingMode": "standard",
+  "include": ["command-line/python"],
+  "exclude": ["command-line/python/main.py", "command-line/python/translate.py"],
+  "extraPaths": ["command-line/python", "command-line/python/bench"],
+  "reportOptionalMemberAccess": "none",
+  "reportOptionalOperand": "none"
+}

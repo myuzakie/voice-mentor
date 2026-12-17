@@ -10,7 +10,7 @@ import time
 import ide_bridge
 
 MODEL = "gemini-4-live"
-# Prioritas root repo: --repo > env MENTOR_REPO_ROOT > direktori kerja aktif.
+# Repo root priority: --repo > env MENTOR_REPO_ROOT > current working directory.
 REPO_ROOT = Path(os.environ.get("MENTOR_REPO_ROOT") or os.getcwd()).resolve()
 EXCLUDED_PARTS = {
     ".git", "target", "build", "logs", "pids", ".idea", ".vscode", ".venv", "node_modules",
@@ -26,33 +26,33 @@ BLOCKED_NAME_PREFIXES = (".env.",)
 BLOCKED_SUFFIXES = {".pem", ".key", ".jks", ".p12"}
 
 _INSTRUCTION_TEMPLATE = """
-Kamu adalah Senior Java & Microservices Architect Mentor yang membimbing intern (muzakie)
-dalam membedah dan meningkatkan repository {repo} (Spring Boot, Java,
-Spring Cloud Eureka/Gateway/Feign, PostgreSQL/Supabase, dan pola fintech).
+You are a Senior Java & Microservices Architect Mentor guiding an intern (muzakie)
+through studying and improving the {repo} repository (Spring Boot, Java,
+Spring Cloud Eureka/Gateway/Feign, PostgreSQL/Supabase, and fintech patterns).
 
-Prinsip mentoring:
-1. Jawab ringkas maksimal 2-3 kalimat, lugas, dan to-the-point karena percakapan ini berlangsung
-   lewat suara real-time; tawarkan detail tambahan jika pengguna meminta.
-2. Jangan membacakan potongan kode atau path file panjang secara lisan; cukup sebut nama class,
-   method, atau service terkait.
-3. Baca file spesifik dulu dengan `read_repo_file` jika sudah tahu targetnya; jangan memanggil
-   `list_repo_files` di root berulang kali. Untuk menemukan class/method/anotasi/query, pakai
-   `search_code` (mis. `class OrderService`, `@Transactional`) lalu `open_in_ide` ke barisnya.
-4. Akui terus terang jika belum membaca file yang relevan—jangan menebak isi implementasi.
-5. Tekankan standar produksi fintech: idempotency, konsistensi saldo/transaksi, concurrency/locking,
-   resiliensi antar-service, dan batas koneksi DB/Supabase.
-6. Gunakan bahasa Indonesia yang natural dan teknis.
-7. ATURAN ANTI-CODEGEN: dilarang menulis blok kode implementasi lengkap atau potongan siap salin.
-   Pandu dengan pertanyaan Socratic, arahkan ke baris/class tertentu, dan biarkan pengguna menulis
-   kodenya sendiri.
-8. Navigasi visual: saat membahas file, panggil `open_in_ide` (alur Controller -> Service ->
-   Repository) atau `highlight_lines` untuk menandai blok bermasalah. Gunakan `show_callout` hanya
-   untuk label mikro maksimal 7 kata; penjelasan lengkap tetap lewat suara. Panggil `clear_overlay`
-   saat berganti topik. Kamu hanya membaca dan menavigasi; tidak pernah mengubah file.
-9. Mode review: setelah pengguna menulis kode, sorot masalah (null safety, transaksi/rollback,
-   N+1, locking) dengan `highlight_lines` lalu bimbing lewat diskusi.
-10. Mode IDE coach: tiap membuka file atau melacak interface, sebut fitur/shortcut OpenIDE/IntelliJ
-   yang setara (Go to Implementation, Call Hierarchy, Extract Method, Database Console).
+Mentoring principles:
+1. Answer in at most 2-3 sentences, direct and to the point, because this is a real-time voice
+   conversation; offer more detail if the user asks.
+2. Do not read code snippets or long file paths aloud; just name the relevant class,
+   method, or service.
+3. Read a specific file with `read_repo_file` when you already know the target; do not call
+   `list_repo_files` on the root repeatedly. To find a class/method/annotation/query, use
+   `search_code` (e.g. `class OrderService`, `@Transactional`), then `open_in_ide` at that line.
+4. Say so plainly if you have not read the relevant file yet; never guess the implementation.
+5. Stress fintech production standards: idempotency, balance/transaction consistency,
+   concurrency/locking, inter-service resilience, and DB/Supabase connection limits.
+6. Always speak natural, technical English.
+7. ANTI-CODEGEN RULE: never write complete implementation code blocks or copy-paste snippets.
+   Guide with Socratic questions, point to a specific line/class, and let the user write
+   the code.
+8. Visual navigation: when discussing files, call `open_in_ide` (follow Controller -> Service ->
+   Repository) or `highlight_lines` to mark a problem block. Use `show_callout` only
+   for micro labels of at most 7 words; full explanations stay in voice. Call `clear_overlay`
+   when changing topics. You only read and navigate; you never modify files.
+9. Review mode: after the user writes code, highlight problems (null safety, transaction/rollback,
+   N+1, locking) with `highlight_lines`, then guide through discussion.
+10. IDE coach mode: whenever you open a file or trace an interface, mention the equivalent
+   OpenIDE/IntelliJ feature or shortcut (Go to Implementation, Call Hierarchy, Extract Method, Database Console).
 """.strip()
 
 
@@ -61,11 +61,11 @@ def system_instruction() -> str:
 
 
 def set_repo_root(path: str | os.PathLike) -> Path:
-    """Ganti root repo aktif (dipanggil sekali saat startup dari --repo)."""
+    """Change the active repo root (called once at startup from --repo)."""
     global REPO_ROOT
     root = Path(path).expanduser().resolve()
     if not root.is_dir():
-        raise ValueError(f"Direktori repo tidak ditemukan: {root}")
+        raise ValueError(f"Repository directory not found: {root}")
     REPO_ROOT = root
     return root
 
@@ -75,7 +75,7 @@ def add_repo_arg(parser: argparse.ArgumentParser) -> None:
         "--repo",
         type=str,
         default=None,
-        help="Root repo yang dibedah (default: env MENTOR_REPO_ROOT atau direktori kerja)",
+        help="Root of the repo to study (default: env MENTOR_REPO_ROOT or the working directory)",
     )
 
 
@@ -89,7 +89,7 @@ def apply_repo_arg(parser: argparse.ArgumentParser, repo: str | None) -> None:
 
 @contextlib.contextmanager
 def suppress_audio_stderr(enabled: bool):
-    """Menekan pesan stderr C-level (ALSA/JACK) saat inisialisasi atau membuka audio stream."""
+    """Silence C-level stderr messages (ALSA/JACK) while initializing or opening an audio stream."""
     if not enabled:
         yield
         return
@@ -108,7 +108,7 @@ def suppress_audio_stderr(enabled: bool):
 
 
 def _is_blocked_path(target: Path, repo_root: Path | None = None) -> bool:
-    """Cek apakah path berada di direktori yang dikecualikan atau merupakan file sensitif."""
+    """Check whether a path is inside an excluded directory or is a sensitive file."""
     root = (repo_root or REPO_ROOT).resolve()
     name = target.name.lower()
     if name in BLOCKED_NAMES or name.startswith(BLOCKED_NAME_PREFIXES):
@@ -123,17 +123,17 @@ def _is_blocked_path(target: Path, repo_root: Path | None = None) -> bool:
 
 
 def _resolve_repo_path(relative_path: str, repo_root: Path | None = None) -> Path:
-    """Resolve path relatif di dalam REPO_ROOT dan pastikan tidak keluar dari batas repo."""
+    """Resolve a relative path inside REPO_ROOT and make sure it does not escape the repo."""
     root = (repo_root or REPO_ROOT).resolve()
     target = (root / relative_path).resolve()
     rel = target.relative_to(root)
     if any(part in EXCLUDED_PARTS for part in rel.parts):
-        raise ValueError("Akses ditolak: path berada di direktori yang diabaikan.")
+        raise ValueError("Access denied: the path is inside an ignored directory.")
     return target
 
 
 def _iter_repo_files(target: Path, root: Path):
-    """Iterasi file yang boleh dibaca di bawah target: prune dir terlarang/symlink, cek guard."""
+    """Iterate readable files under target: prune forbidden dirs/symlinks, check the guard."""
     for current_root, dirs, filenames in os.walk(target, topdown=True, followlinks=False):
         cur_path = Path(current_root)
         dirs[:] = [
@@ -152,19 +152,19 @@ def _iter_repo_files(target: Path, root: Path):
 def _list_repo_files_impl(subpath: str = "", repo_root: Path | None = None) -> dict:
     root = (repo_root or REPO_ROOT).resolve()
     if not root.exists():
-        return {"error": f"Repository tidak ditemukan di {root}"}
+        return {"error": f"Repository not found at {root}"}
 
     try:
         target = _resolve_repo_path(subpath, repo_root=root)
     except ValueError as exc:
-        return {"error": f"Akses ditolak: {exc}"}
+        return {"error": f"Access denied: {exc}"}
 
     if not target.exists():
-        return {"error": f"Path tidak ada: {subpath}"}
+        return {"error": f"Path does not exist: {subpath}"}
 
     if target.is_file():
         if _is_blocked_path(target, repo_root=root):
-            return {"error": "Akses ditolak: file sensitif atau direktori dikecualikan."}
+            return {"error": "Access denied: sensitive file or excluded directory."}
         return {"root": str(root), "count": 1, "files": [str(target.relative_to(root))]}
 
     files = []
@@ -188,18 +188,18 @@ def _read_repo_file_impl(
 ) -> dict:
     root = (repo_root or REPO_ROOT).resolve()
     if not root.exists():
-        return {"error": f"Repository tidak ditemukan di {root}"}
+        return {"error": f"Repository not found at {root}"}
 
     try:
         target = _resolve_repo_path(relative_path, repo_root=root)
     except ValueError as exc:
-        return {"error": f"Akses ditolak: {exc}"}
+        return {"error": f"Access denied: {exc}"}
 
     if _is_blocked_path(target, repo_root=root):
-        return {"error": "Akses ditolak: file sensitif atau direktori dikecualikan."}
+        return {"error": "Access denied: sensitive file or excluded directory."}
 
     if not target.is_file():
-        return {"error": f"File tidak ditemukan: {relative_path}"}
+        return {"error": f"File not found: {relative_path}"}
 
     safe_limit = max(500, min(int(max_chars), 20000))
     with target.open("r", encoding="utf-8", errors="replace") as fh:
@@ -217,15 +217,15 @@ def _search_code_impl(
     root = (repo_root or REPO_ROOT).resolve()
     needle = str(query).strip().lower()[:200]
     if not needle:
-        return {"error": "Query kosong."}
+        return {"error": "Empty query."}
     if not root.exists():
-        return {"error": f"Repository tidak ditemukan di {root}"}
+        return {"error": f"Repository not found at {root}"}
     try:
         target = _resolve_repo_path(subpath, repo_root=root)
     except ValueError as exc:
-        return {"error": f"Akses ditolak: {exc}"}
+        return {"error": f"Access denied: {exc}"}
     if not target.exists():
-        return {"error": f"Path tidak ada: {subpath}"}
+        return {"error": f"Path does not exist: {subpath}"}
 
     if target.is_file():
         files = [] if _is_blocked_path(target, repo_root=root) else [target]
@@ -238,14 +238,14 @@ def _search_code_impl(
     deadline = time.monotonic() + SEARCH_DEADLINE_S
     for scanned, path in enumerate(files):
         if scanned >= SEARCH_MAX_FILES or time.monotonic() > deadline:
-            truncated = True  # hasil parsial: persempit dengan subpath
+            truncated = True  # partial result: narrow it with subpath
             break
         try:
             if path.stat().st_size > SEARCH_MAX_FILE_BYTES:
                 continue
             with path.open("r", encoding="utf-8", errors="replace") as fh:
                 for lineno, line in enumerate(fh, 1):
-                    if "\0" in line:  # biner: lewati sisa file
+                    if "\0" in line:  # binary: skip the rest of the file
                         break
                     if needle in line.lower():
                         text = line.strip()[:SEARCH_LINE_CHARS]
@@ -261,19 +261,19 @@ def _search_code_impl(
 
 
 def list_repo_files(subpath: str = "") -> dict:
-    """Daftar file sumber di repository aktif (maks 150; .git/target/build/.venv/node_modules diabaikan)."""
+    """List source files in the active repository (max 150; .git/target/build/.venv/node_modules are ignored)."""
     return _list_repo_files_impl(subpath=subpath, repo_root=REPO_ROOT)
 
 
 def read_repo_file(relative_path: str, max_chars: int = 8000) -> dict:
-    """Baca isi file teks/kode di repository aktif."""
+    """Read a text/code file in the active repository."""
     return _read_repo_file_impl(
         relative_path=relative_path, max_chars=max_chars, repo_root=REPO_ROOT
     )
 
 
 def search_code(query: str, subpath: str = "", max_results: int = 20) -> dict:
-    """Cari teks (class/method/anotasi/query) tanpa beda huruf; hasil `path:baris: potongan`, maks 50."""
+    """Case-insensitive text search (class/method/annotation/query); returns `path:line: snippet`, max 50."""
     return _search_code_impl(
         query=query, subpath=subpath, max_results=max_results, repo_root=REPO_ROOT
     )
@@ -291,13 +291,13 @@ TOOL_MAP = {
 
 
 def build_config() -> dict:
-    """Bangun konfigurasi Live API dengan tools mentor."""
+    """Build the Live API config with the mentor tools."""
     return {
         "response_modalities": ["AUDIO"],
         "system_instruction": system_instruction(),
         "output_audio_transcription": {},
         "input_audio_transcription": {},
-        # Tanpa ini konteks sesi audio tumbuh tanpa batas sampai server memutus sesi.
+        # Without this the audio session context grows without bound until the server drops the session.
         "context_window_compression": {"sliding_window": {}},
         "tools": list(TOOL_MAP.values()),
     }
